@@ -18,10 +18,14 @@ NodeCallable = Callable[[dict[str, Any]], dict[str, Any]]
 def build_nodes(
     tools: ToolBundle,
     settings: Settings,
-    llm_factory: Callable[[], GroqClient] | None = None,
+    llm_factory: Callable[..., GroqClient] | None = None,
 ) -> dict[str, NodeCallable]:
     """Construct all LangGraph nodes with injected tools, settings, and Groq factory."""
-    get_groq_client = llm_factory or (lambda: create_groq_client(settings=settings))
+    get_groq_client = llm_factory or (
+        lambda model_override=None: create_groq_client(
+            settings=settings, model_override=model_override
+        )
+    )
 
     return {
         "classer": classify_intent,

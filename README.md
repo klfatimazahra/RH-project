@@ -1,8 +1,45 @@
-# Lumen RH — Modular HR Assistant (Groq API)
+# Lumen RH
 
-A simple, cross-platform HR assistant built with **LangGraph**, **Pydantic**, **Groq API** (`llama-3.1-8b-instant`), and a SQLite web portal.
+Lumen RH est un assistant conversationnel pour les demandes de ressources humaines.
+Il répond aux questions sur la politique RH, consulte les soldes de congés, prépare
+des demandes de congé ou de télétravail et refuse les questions hors sujet.
 
----
+Le projet utilise Python, LangGraph, Pydantic, SQLite et l’API Groq. Il fournit une
+interface employé, un espace administrateur et un module d’évaluation des modèles.
+
+## Démarrage rapide — Docker recommandé
+
+Depuis le dossier `Lumen` :
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Renseignez `GROQ_API_KEY` , `LANGSMITH_API_KEY`dans `.env`, puis lancez :
+
+```powershell
+docker compose up --build -d
+```
+
+Ouvrez <http://127.0.0.1:8082/>.
+
+Pour suivre les logs ou arrêter le projet :
+
+```powershell
+docker compose logs -f portail
+docker compose down
+```
+## login with the default password 
+- Pour un Employee : `E01` , `RH_EMPLOYEE`(password)
+- Pour un ADMIN : `admin` , `RH_ADMIN`(adminpassword)
+## Fonctionnement général
+
+- `data/` contient la politique RH, les soldes, les jours fériés et les cas de test.
+- `nodes/`, `graph/` et `tools/` contiennent la logique de l’assistant.
+- `server/` fournit le portail web et l’API.
+- `static/` contient l’interface utilisateur.
+- `evaluation/` contient la calibration, l’évaluation et le stockage des résultats.
+- `tests/` contient les tests automatisés.
 
 ## 1. Architecture Overview
 
@@ -39,6 +76,7 @@ Lumen/
 │   └── web_portal.py            # Full web portal (sessions, auth, static UI, API routes)
 ├── evaluation/
 │   ├── eval_cases.py            # Loads data/cas.csv and computes deterministic scores
+│   ├── store.py                 # Atomic latest snapshots + timestamped history
 │   ├── benchmark_runner.py      # Runs direct/RAG benchmarks with Groq
 │   ├── answer_judge.py          # Groq LLM-as-a-judge evaluator + factual guardrails
 │   ├── results_checker.py       # Integrity checker for comparatif.csv and essai*.json
@@ -50,78 +88,3 @@ Lumen/
 ├── mesures/                     # Empty folder reserved for evaluation outputs
 └── resultats/                   # Empty folder reserved for archived evaluation outputs
 ```
-
----
-
-## 2. Prerequisites
-
-- **Docker Desktop** (recommended), **or** **Python 3.13+** with `pip`
-- A **Groq API key** from <https://console.groq.com/keys>
-
----
-
-## 3. Setup on Windows (PowerShell)
-
-```powershell
-cd Lumen
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-Copy-Item .env.example .env
-```
-
-Open `Lumen/.env` and paste your `GROQ_API_KEY` (never commit or share `.env`).
-If `RH_EMPLOYEE`, `RH_ADMIN`, or `RH_KEY` are left empty, secure random values are generated and printed at startup.
-
----
-
-## 4. Running the Project
-
-### Option A: Docker Compose (Recommended)
-```powershell
-docker compose up --build -d
-```
-Open <http://127.0.0.1:8082/>.
-
-Retrieve auto-generated demo credentials from container logs:
-```powershell
-docker compose logs --no-color portail | Select-String "Code E01 :" | Select-Object -Last 1
-docker compose logs --no-color portail | Select-String "Code RH :" | Select-Object -Last 1
-```
-
-Run tests inside Docker:
-```powershell
-docker compose exec -T portail python -m unittest discover -s tests -v
-```
-
-### Option B: Run Locally with Python
-```powershell
-# Web portal (http://127.0.0.1:8080)
-python -m server.web_portal
-
-# Lightweight API only (POST /question with X-API-Key)
-python -m server.api_server
-
-# Unit tests
-python -m unittest discover -s tests -v
-```
-
-### Evaluation Commands (Optional)
-```powershell
-python -m evaluation.benchmark_runner mesures
-python -m evaluation.answer_judge mesures
-python -m evaluation.results_checker mesures
-python -m evaluation.langsmith_publisher mesures
-```
-
----
-
-## 5. Quick Troubleshooting
-
-| Issue | Fix |
-|---|---|
-| `Missing GROQ_API_KEY` | Copy `.env.example` to `.env` inside `Lumen/` and paste your real Groq API key. |
-| Port `8082` already in use | Stop the conflicting container/process or change `"127.0.0.1:8082:8080"` in `compose.yaml`. |
-| `mesures/` or `resultats/` empty in Admin UI | Expected until you run `evaluation.benchmark_runner` and `evaluation.answer_judge`. |
-| `401 Unauthorized` on `/question` API | Pass the `Clé API` printed at startup in the `X-API-Key` header. |

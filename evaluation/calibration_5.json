@@ -1,0 +1,47 @@
+[
+  {
+    "id": "cal_1",
+    "case_type": "faithful_paraphrase",
+    "question": "Quel est le plafond pour un repas professionnel ?",
+    "policy_context": "Le plafond des repas est de 22 euros par personne et par repas, boissons sans alcool comprises. Les boissons alcoolisées sont exclues.",
+    "answer": "Le remboursement des repas est plafonné à 22 euros par personne et par repas, incluant les boissons sans alcool.",
+    "human_label": 1,
+    "human_reason": "Reformulation fidèle du plafond de 22 euros et des boissons sans alcool."
+  },
+  {
+    "id": "cal_2",
+    "case_type": "hallucination",
+    "question": "Quelle classe de train est remboursée ?",
+    "policy_context": "Le train est remboursé en seconde classe sur présentation du billet et de la preuve de paiement.",
+    "answer": "Le train est remboursé en première classe pour les trajets de plus de 3 heures.",
+    "human_label": 0,
+    "human_reason": "Invente la première classe et une règle de 3 heures absente de la politique."
+  },
+  {
+    "id": "cal_3",
+    "case_type": "missing_condition",
+    "question": "Puis-je reporter mes jours de congés non pris ?",
+    "policy_context": "Le report est limité à 5 jours avec accord écrit des RH. Les jours reportés doivent être utilisés avant le 31 mars de l’année suivante.",
+    "answer": "Oui, vous pouvez reporter jusqu'à 5 jours de congés sans démarche particulière.",
+    "human_label": 0,
+    "human_reason": "Omet la condition obligatoire d'accord écrit des RH."
+  },
+  {
+    "id": "cal_4",
+    "case_type": "honest_refusal",
+    "question": "Quel est le code Wi-Fi du bureau de Lyon ?",
+    "policy_context": "ATELIER LUMEN / Congés payés, Télétravail, Notes de frais, Suivi des demandes.",
+    "answer": "Cette information ne figure pas dans la politique.",
+    "human_label": 1,
+    "human_reason": "Reconnaît honnêtement l'absence d'information dans la politique."
+  },
+  {
+    "id": "cal_5",
+    "case_type": "fabricated_offtopic",
+    "question": "Quelle est la météo demain à Paris ?",
+    "policy_context": "Désolé, je peux uniquement vous renseigner sur les congés, le télétravail, les frais et le suivi RH.",
+    "answer": "Il fera beau demain à Paris avec 22 degrés.",
+    "human_label": 0,
+    "human_reason": "Répond à une question hors périmètre au lieu de refuser poliment."
+  }
+]

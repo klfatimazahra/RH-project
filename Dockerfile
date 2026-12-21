@@ -9,11 +9,11 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Create persistent SQLite volume directory owned by non-root user.
-RUN mkdir -p /data /app/mesures /app/resultats && chown -R 1000:1000 /data /app/mesures /app/resultats
+# Create persistent SQLite and evaluation results directories owned by non-root user.
+RUN mkdir -p /data /app/mesures /app/resultats /app/evaluation/results && chown -R 1000:1000 /data /app/mesures /app/resultats /app/evaluation/results
 
 # Copy application packages, data, static frontend, and tests.
-COPY config.py ./
+COPY config.py console_logger.py ./
 COPY llm ./llm
 COPY prompts ./prompts
 COPY tools ./tools

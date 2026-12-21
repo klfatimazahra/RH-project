@@ -1,4 +1,4 @@
-"""Simple, centralized Groq API client using Llama 3.1 8B Instant by default."""
+"""Simple, centralized Groq API client supporting model overrides and reasoning controls."""
 
 from __future__ import annotations
 
@@ -41,6 +41,16 @@ def _is_rate_limit_error(exc: Exception) -> bool:
     return "ratelimit" in text or "rate limit" in text or "429" in text
 
 
+def _model_extra_kwargs(model: str) -> dict[str, Any]:
+    """Return safe, low-token reasoning parameters per Groq model family."""
+    lowered = model.lower()
+    if "gpt-oss" in lowered:
+        return {"reasoning_effort": "low", "reasoning_format": "hidden"}
+    if "qwen" in lowered:
+        return {"reasoning_effort": "none"}
+    return {}
+
+
 class GroqClient:
     """Minimal wrapper around the official Groq SDK for JSON and multiple-choice calls."""
 
@@ -49,7 +59,7 @@ class GroqClient:
         api_key: str,
         model: str,
         temperature: float = 0.0,
-        max_tokens: int = 512,
+        max_tokens: int = 800,
         timeout: int = 45,
         max_retries: int = 3,
     ) -> None:
@@ -58,6 +68,7 @@ class GroqClient:
         self.max_tokens = max_tokens
         self.timeout = timeout
         self.max_retries = max_retries
+        self.last_usage: dict[str, int] = {}
         try:
             from groq import Groq
         except ImportError as exc:
@@ -67,16 +78,25 @@ class GroqClient:
         self._client = Groq(api_key=api_key, timeout=timeout)
 
     def _call_json(self, system_prompt: str, user_prompt: str) -> str:
-        response = self._client.chat.completions.create(
-            model=self.model,
-            temperature=self.temperature,
-            max_tokens=self.max_tokens,
-            response_format={"type": "json_object"},
-            messages=[
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+            "response_format": {"type": "json_object"},
+            "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-        )
+            **_model_extra_kwargs(self.model),
+        }
+        response = self._client.chat.completions.create(**kwargs)
+        usage = getattr(response, "usage", None)
+        if usage is not None:
+            self.last_usage = {
+                "prompt_tokens": int(getattr(usage, "prompt_tokens", 0) or 0),
+                "completion_tokens": int(getattr(usage, "completion_tokens", 0) or 0),
+                "total_tokens": int(getattr(usage, "total_tokens", 0) or 0),
+            }
         content = response.choices[0].message.content
         if not content:
             raise GroqAPIError("Groq returned an empty response.")
@@ -108,8 +128,11 @@ class GroqClient:
         return choice
 
 
-def create_groq_client(settings: Settings | None = None) -> GroqClient:
-    """Create a configured GroqClient from Settings (reads GROQ_API_KEY and GROQ_MODEL)."""
+def create_groq_client(
+    settings: Settings | None = None,
+    model_override: str | None = None,
+) -> GroqClient:
+    """Create a configured GroqClient, optionally overriding the model ID."""
     cfg = settings or load_settings()
     try:
         api_key = require_groq_key(cfg)
@@ -117,7 +140,7 @@ def create_groq_client(settings: Settings | None = None) -> GroqClient:
         raise MissingAPIKeyError(str(exc)) from exc
     return GroqClient(
         api_key=api_key,
-        model=cfg.groq_model,
+        model=model_override or cfg.groq_model,
         temperature=cfg.groq_temperature,
         max_tokens=cfg.groq_max_tokens,
         timeout=cfg.groq_timeout,

@@ -92,7 +92,11 @@ def create_question_node(
             return _rule_based_answer(state, tools)
 
         version = int(state.get("version") or default_version)
-        client = get_groq_client()
+        model_override = state.get("model") or None
+        try:
+            client = get_groq_client(model_override)
+        except TypeError:
+            client = get_groq_client()
 
         if state.get("rag", False):
             docs = tools.retrieve_passages(state["q"], 2)

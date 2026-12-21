@@ -29,10 +29,13 @@ def _settings(**overrides) -> Settings:
     defaults = dict(
         groq_api_key="your_groq_api_key_here",
         groq_model="llama-3.1-8b-instant",
+        judge_model="openai/gpt-oss-120b",
         groq_temperature=0.0,
         groq_max_tokens=512,
         groq_timeout=30,
         prompt_version=2,
+        langsmith_api_key=None,
+        langsmith_project="assistant-rh-sujet9",
         database_path=":memory:",
         bind_host="127.0.0.1",
         port=8080,

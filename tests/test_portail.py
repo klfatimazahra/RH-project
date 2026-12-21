@@ -38,7 +38,7 @@ class PortalWorkflowTests(unittest.TestCase):
     def test_leave_validation_deducts_balance(self) -> None:
         req_id = self.create_request()
         decision = {"id": req_id, "decision": "Acceptée"}
-        self.assertRaises(PermissionError, portal.dispatch, "/admin", decision)
+        self.assertRaises(portal.AuthForbiddenError, portal.dispatch, "/admin", decision)
         portal.dispatch("/admin", decision, True)
         self.assertRaises(ValueError, portal.dispatch, "/admin", decision, True)
         portal.init_portal_db()

@@ -24,6 +24,8 @@ HOLIDAYS_PATH: Path = DATA_DIR / "jours_feries.csv"
 CASES_PATH: Path = DATA_DIR / "cas.csv"
 
 DEFAULT_GROQ_MODEL: str = "llama-3.1-8b-instant"
+DEFAULT_JUDGE_MODEL: str = "openai/gpt-oss-120b"
+EVAL_MODELS: tuple[str, ...] = ("openai/gpt-oss-20b", "qwen/qwen3.8-27b")
 _PLACEHOLDER_PREFIXES: tuple[str, ...] = ("your_", "replace_", "changeme")
 
 # Load Lumen/.env without overriding variables already set by Docker/OS.
@@ -70,10 +72,13 @@ class Settings:
 
     groq_api_key: str | None
     groq_model: str
+    judge_model: str
     groq_temperature: float
     groq_max_tokens: int
     groq_timeout: int
     prompt_version: int
+    langsmith_api_key: str | None
+    langsmith_project: str
     database_path: str
     bind_host: str
     port: int
@@ -86,6 +91,11 @@ class Settings:
         """True when a real (non-placeholder) GROQ_API_KEY is available."""
         return _is_real_key(self.groq_api_key)
 
+    @property
+    def langsmith_configured(self) -> bool:
+        """True when a non-empty LANGSMITH_API_KEY is configured."""
+        return _is_real_key(self.langsmith_api_key)
+
 
 def load_settings() -> Settings:
     """Load and validate configuration from environment variables."""
@@ -93,10 +103,14 @@ def load_settings() -> Settings:
     return Settings(
         groq_api_key=os.getenv("GROQ_API_KEY") or None,
         groq_model=os.getenv("GROQ_MODEL", DEFAULT_GROQ_MODEL).strip() or DEFAULT_GROQ_MODEL,
+        judge_model=os.getenv("JUDGE_MODEL", DEFAULT_JUDGE_MODEL).strip() or DEFAULT_JUDGE_MODEL,
         groq_temperature=_parse_float("GROQ_TEMPERATURE", 0.0, minimum=0.0, maximum=2.0),
-        groq_max_tokens=_parse_int("GROQ_MAX_TOKENS", 512, minimum=1, maximum=8192),
+        groq_max_tokens=_parse_int("GROQ_MAX_TOKENS", 800, minimum=1, maximum=8192),
         groq_timeout=_parse_int("GROQ_TIMEOUT", 45, minimum=5, maximum=300),
         prompt_version=_parse_int("PROMPT_VERSION", 2, minimum=1, maximum=2),
+        langsmith_api_key=os.getenv("LANGSMITH_API_KEY") or None,
+        langsmith_project=os.getenv("LANGSMITH_PROJECT", "assistant-rh-sujet9").strip()
+        or "assistant-rh-sujet9",
         database_path=db_env if db_env else str(BASE_DIR / "lumen.db"),
         bind_host=os.getenv("BIND", "127.0.0.1").strip() or "127.0.0.1",
         port=_parse_int("PORT", 8080, minimum=1, maximum=65535),

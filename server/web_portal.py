@@ -16,7 +16,11 @@ from pathlib import Path
 from threading import Lock
 from typing import Any
 
-from config import MESURES_DIR, RESULTATS_DIR, STATIC_DIR, Settings, load_settings
+from config import EVAL_MODELS, MESURES_DIR, RESULTATS_DIR, STATIC_DIR, Settings, load_settings
+from console_logger import log_event
+from evaluation.judge import CALIBRATION_FILE, run_calibration
+from evaluation.runner import run_matrix
+from evaluation.store import check_results_writable, get_results_dir, load_calibration, load_experiments
 from graph.hr_workflow import build_hr_workflow
 from llm.llm_provider import GroqAPIError, MissingAPIKeyError
 from nodes.response_schema import format_answer
@@ -35,6 +39,11 @@ api_key: str = settings.rh_api_key
 
 _sessions: dict[str, tuple[str, float]] = {}
 _sessions_lock = Lock()
+_eval_lock = Lock()
+_eval_running: bool = False
+_eval_error: str | None = None
+_eval_kind: str | None = None
+_eval_results: dict[str, Any] = {"calibration": None, "experiments": None}
 
 _STATIC_FILES: dict[str, str] = {
     "/": "index.html",
@@ -43,6 +52,10 @@ _STATIC_FILES: dict[str, str] = {
     "/admin.js": "admin.js",
     "/lina.png": "lina.png",
 }
+
+
+class AuthForbiddenError(Exception):
+    """Raised when an authenticated or unauthenticated caller lacks RBAC permission."""
 
 
 def init_portal_db() -> None:
@@ -102,7 +115,7 @@ def dispatch(route: str, payload: dict[str, Any], is_admin: bool = False) -> dic
 
         if route == "/admin":
             if not is_admin:
-                raise PermissionError()
+                raise AuthForbiddenError()
             conn.execute("BEGIN IMMEDIATE")
             if "employee" in payload:
                 emp = payload["employee"]
@@ -200,6 +213,7 @@ def dispatch(route: str, payload: dict[str, Any], is_admin: bool = False) -> dic
             _require(version in (1, 2), "Version de prompt invalide (1 ou 2).")
             use_rag = payload.get("rag") is True
 
+            started = time.perf_counter()
             result = workflow.invoke(
                 {
                     "q": logged_question,
@@ -208,6 +222,12 @@ def dispatch(route: str, payload: dict[str, Any], is_admin: bool = False) -> dic
                     "rag": use_rag,
                     "balance": current_employee()["balance"],
                 }
+            )
+            elapsed_ms = round(1000 * (time.perf_counter() - started), 1)
+            log_event(
+                "CHAT",
+                f"user={employee_id} | q={logged_question[:60]!r} | intent={result.get('intention')} | "
+                f"section={result.get('section_citee')} | {elapsed_ms}ms",
             )
             if "token" in result:
                 tok = result["token"]
@@ -285,6 +305,7 @@ class PortalHandler(APIHandler):
         self.wfile.write(body)
 
     def do_POST(self) -> None:
+        global _eval_running, _eval_error, _eval_kind, _eval_results
         try:
             is_api_call = secrets.compare_digest(
                 self.headers.get("X-API-Key", "").encode(),
@@ -297,7 +318,7 @@ class PortalHandler(APIHandler):
                 and self.headers.get("X-Lumen") == "demo"
             )
             if not is_api_call and not is_local_ui:
-                raise PermissionError()
+                raise AuthForbiddenError()
 
             content_length = int(self.headers.get("Content-Length", "0"))
             _require(0 < content_length < 8192, "Taille invalide.")
@@ -315,14 +336,17 @@ class PortalHandler(APIHandler):
                     str(payload.get("password", "")).encode(),
                     record[1].encode(),
                 ):
+                    log_event("AUTH", f"Échec de connexion : identifiant={username or '?'} | raison=identifiants invalides")
                     self.send_json(401, {"error": "Identifiant ou mot de passe incorrect."})
                     return
                 self._set_session_role(record[0])
+                log_event("AUTH", f"Connexion réussie : utilisateur={username} | rôle={'RH_ADMIN' if record[0]=='admin' else 'RH_EMPLOYEE'}")
                 self.send_json(200, {"role": record[0]})
                 return
 
             if self.path == "/logout":
                 self._set_session_role(None)
+                log_event("AUTH", f"Déconnexion : rôle={role or 'anonyme'}")
                 self.send_json(200, {})
                 return
 
@@ -334,38 +358,159 @@ class PortalHandler(APIHandler):
                 role = "admin" if is_admin_key else "employee"
 
             if not role:
+                log_event("AUTH", f"Accès refusé (401) sur POST {self.path} | raison=non authentifié")
                 self.send_json(401, {"error": "Veuillez vous connecter."})
                 return
 
-            allowed = {"employee": ("/state", "/question", "/cancel"), "admin": ("/admin", "/state")}
+            allowed = {
+                "employee": ("/state", "/question", "/cancel"),
+                "admin": ("/admin", "/state", "/eval/state", "/eval/calibrate", "/eval/run"),
+            }
             if self.path not in allowed[role]:
-                raise PermissionError()
+                log_event("AUTH", f"Accès refusé (403) sur POST {self.path} | rôle={role} | raison=route non autorisée")
+                raise AuthForbiddenError()
+
+            if self.path == "/eval/state":
+                cal_cases = json.loads(CALIBRATION_FILE.read_text(encoding="utf-8")) if CALIBRATION_FILE.exists() else []
+                with _eval_lock:
+                    calibration = _eval_results["calibration"]
+                    experiments = _eval_results["experiments"]
+                    eval_running = _eval_running
+                    eval_kind = _eval_kind
+                    eval_error = _eval_error
+                self.send_json(
+                    200,
+                    {
+                        "langsmith_configured": settings.langsmith_configured,
+                        "langsmith_project": settings.langsmith_project,
+                        "judge_model": settings.judge_model,
+                        "eval_models": list(EVAL_MODELS),
+                        "calibration_cases": cal_cases,
+                        "calibration": calibration,
+                        "experiments": experiments,
+                        "eval_running": eval_running,
+                        "eval_kind": eval_kind,
+                        "eval_error": eval_error,
+                    },
+                )
+                return
+
+            if self.path == "/eval/calibrate":
+                with _eval_lock:
+                    if _eval_running:
+                        self.send_json(409, {"error": "Une évaluation est déjà en cours."})
+                        return
+                    _eval_running = True
+                    _eval_kind = "calibration"
+                    _eval_error = None
+
+                def _bg_calibration() -> None:
+                    global _eval_running, _eval_error, _eval_kind, _eval_results
+                    try:
+                        result = run_calibration(judge_model=payload.get("judge_model"))
+                        with _eval_lock:
+                            _eval_results["calibration"] = result
+                    except Exception as exc:
+                        _eval_error = str(exc)
+                        log_event("ERREUR", f"Calibration : {exc}")
+                    finally:
+                        with _eval_lock:
+                            _eval_running = False
+                            _eval_kind = None
+
+                import threading
+                threading.Thread(target=_bg_calibration, daemon=True).start()
+                self.send_json(202, {"started": True})
+                return
+
+            if self.path == "/eval/run":
+                with _eval_lock:
+                    if _eval_running:
+                        self.send_json(409, {"error": "Une évaluation est déjà en cours."})
+                        return
+                    _eval_running = True
+                    _eval_kind = "evaluation"
+                    _eval_error = None
+
+                config_id = payload.get("config_id") or None
+                limit = int(payload["limit"]) if payload.get("limit") else None
+
+                def _bg_eval() -> None:
+                    global _eval_running, _eval_error, _eval_kind, _eval_results
+                    try:
+                        with _eval_lock:
+                            initial_results = _eval_results.get("experiments")
+
+                        def _on_progress(result: dict[str, Any]) -> None:
+                            with _eval_lock:
+                                _eval_results["experiments"] = result
+
+                        result = run_matrix(
+                            config_id=config_id,
+                            limit=limit,
+                            initial_results=initial_results,
+                            progress_callback=_on_progress,
+                        )
+                        with _eval_lock:
+                            _eval_results["experiments"] = result
+                    except Exception as exc:
+                        _eval_error = str(exc)
+                        log_event("ERREUR", f"Évaluation : {exc}")
+                    finally:
+                        with _eval_lock:
+                            _eval_running = False
+                            _eval_kind = None
+
+                import threading
+                threading.Thread(target=_bg_eval, daemon=True).start()
+                self.send_json(202, {"started": True})
+                return
 
             self.send_json(200, dispatch(self.path, payload, role == "admin"))
-        except PermissionError:
+        except AuthForbiddenError:
             self.send_json(403, {"error": "Accès interdit."})
+        except (OSError, RuntimeError) as exc:
+            log_event("ERREUR", f"POST {self.path} | {exc}")
+            self.send_json(500, {"error": str(exc)[:200]})
         except MissingAPIKeyError as exc:
+            log_event("ERREUR", f"POST {self.path} | {exc}")
             self.send_json(503, {"error": str(exc)})
         except GroqAPIError as exc:
+            log_event("ERREUR", f"POST {self.path} | Groq: {exc}")
             self.send_json(503, {"error": f"Groq indisponible : {exc}"})
         except ValueError as exc:
             self.send_json(400, {"error": str(exc)[:180]})
-        except Exception:
+        except Exception as exc:
+            log_event("ERREUR", f"POST {self.path} | {type(exc).__name__}: {exc}")
             self.send_json(400, {"error": "Impossible de traiter la demande."})
 
 
 def run_portal() -> None:
     """Initialize SQLite and launch the threaded web portal server."""
     init_portal_db()
+    writable, results_info = check_results_writable()
+    global _eval_results
+    _eval_results = {
+        "calibration": load_calibration(),
+        "experiments": load_experiments(),
+    }
+    saved_count = sum(value is not None for value in _eval_results.values())
+    results_status = (
+        f"chargés depuis {get_results_dir()}"
+        if saved_count
+        else "aucun résultat sauvegardé pour l'instant (normal au premier lancement)"
+    )
     print(f"Code E01 : {employee_password}", flush=True)
     print(f"Code RH : {admin_password}", flush=True)
     print(f"Clé API : {api_key}", flush=True)
-    print(
-        f"Groq model: {settings.groq_model} | "
-        f"GROQ_API_KEY: {'configured' if settings.groq_configured else 'MISSING (rules-only mode until .env is set)'}",
-        flush=True,
+    log_event(
+        "STARTUP",
+        f"Prêt sur http://{settings.bind_host}:{settings.port} | "
+        f"GROQ_MODEL={settings.groq_model} | JUDGE_MODEL={settings.judge_model} | "
+        f"LangSmith={'actif (' + settings.langsmith_project + ')' if settings.langsmith_configured else 'désactivé'} | "
+        f"results_dir={'OK (' + results_info + ')' if writable else 'ERREUR: ' + results_info} | "
+        f"résultats={results_status}",
     )
-    print(f"Portal listening on http://{settings.bind_host}:{settings.port}", flush=True)
     ThreadingHTTPServer((settings.bind_host, settings.port), PortalHandler).serve_forever()
 
 
