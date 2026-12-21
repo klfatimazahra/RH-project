@@ -15,7 +15,17 @@ Depuis le dossier `Lumen` :
 Copy-Item .env.example .env
 ```
 
-Renseignez `GROQ_API_KEY` , `LANGSMITH_API_KEY`dans `.env`, puis lancez :
+Renseignez `GROQ_API_KEY` dans `.env`. Pour activer le lien et la synchronisation
+LangSmith, renseignez également `LANGSMITH_API_KEY` et l’URL exacte de votre projet :
+
+```env
+LANGSMITH_PROJECT=assistant-rh-sujet9
+LANGSMITH_ENDPOINT=https://aws.api.smith.langchain.com
+LANGSMITH_WORKSPACE_ID=<workspace-id>
+LANGSMITH_PROJECT_URL=https://aws.smith.langchain.com/o/<workspace-id>/projects/p/<project-id>
+```
+
+Puis lancez :
 
 ```powershell
 docker compose up --build -d
@@ -40,6 +50,36 @@ docker compose down
 - `static/` contient l’interface utilisateur.
 - `evaluation/` contient la calibration, l’évaluation et le stockage des résultats.
 - `tests/` contient les tests automatisés.
+
+## LangSmith dans l’espace Admin
+
+La page Admin **Évaluation** contient une carte LangSmith avec le bouton
+**Ouvrir LangSmith**. Pour utiliser le lien exact de votre workspace, ajoutez dans
+`.env` :
+
+```env
+LANGSMITH_PROJECT=assistant-rh-sujet9
+LANGSMITH_PROJECT_URL=https://smith.langchain.com/o/<workspace>/projects/p/<project>
+```
+
+La carte est visible uniquement par `RH_ADMIN`. Elle permet aussi de synchroniser
+les datasets et les résultats déjà enregistrés, sans relancer Groq.
+
+Commandes Docker disponibles :
+
+```powershell
+# Statut et URL directe du projet LangSmith
+docker compose exec -T portail python -m evaluation.langsmith_sync status
+
+# Synchroniser les datasets locaux
+docker compose exec -T portail python -m evaluation.langsmith_sync datasets
+
+# Synchroniser les résultats existants sans nouvel appel Groq
+docker compose exec -T portail python -m evaluation.langsmith_sync results
+
+# Tout synchroniser
+docker compose exec -T portail python -m evaluation.langsmith_sync all
+```
 
 ## 1. Architecture Overview
 

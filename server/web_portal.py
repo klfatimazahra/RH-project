@@ -19,6 +19,7 @@ from typing import Any
 from config import EVAL_MODELS, MESURES_DIR, RESULTATS_DIR, STATIC_DIR, Settings, load_settings
 from console_logger import log_event
 from evaluation.judge import CALIBRATION_FILE, run_calibration
+from evaluation.langsmith_sync import get_configured_project_url, get_langsmith_status, sync_datasets, sync_results
 from evaluation.runner import run_matrix
 from evaluation.store import check_results_writable, get_results_dir, load_calibration, load_experiments
 from graph.hr_workflow import build_hr_workflow
@@ -285,6 +286,16 @@ class PortalHandler(APIHandler):
         self.cookie_out = f"lumen={new_sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}"
 
     def do_GET(self) -> None:
+        if self.path == "/langsmith/status":
+            if self._get_session_role() != "admin":
+                self.send_json(403, {"error": "Accès interdit."})
+                return
+            try:
+                self.send_json(200, get_langsmith_status())
+            except Exception as exc:
+                log_event("ERREUR", f"[LANGSMITH] Statut : {exc}")
+                self.send_json(200, {"status": "error", "error": str(exc)})
+            return
         if self.path == "/admin.js" and self._get_session_role() != "admin":
             self.send_json(403, {"error": "Accès interdit."})
             return
@@ -364,7 +375,7 @@ class PortalHandler(APIHandler):
 
             allowed = {
                 "employee": ("/state", "/question", "/cancel"),
-                "admin": ("/admin", "/state", "/eval/state", "/eval/calibrate", "/eval/run"),
+                "admin": ("/admin", "/state", "/eval/state", "/eval/calibrate", "/eval/run", "/langsmith/sync-datasets", "/langsmith/sync-results"),
             }
             if self.path not in allowed[role]:
                 log_event("AUTH", f"Accès refusé (403) sur POST {self.path} | rôle={role} | raison=route non autorisée")
@@ -466,6 +477,22 @@ class PortalHandler(APIHandler):
                 self.send_json(202, {"started": True})
                 return
 
+            if self.path == "/langsmith/sync-datasets":
+                try:
+                    self.send_json(200, sync_datasets())
+                except Exception as exc:
+                    log_event("ERREUR", f"[LANGSMITH] Synchronisation datasets : {exc}")
+                    self.send_json(503, {"error": str(exc)})
+                return
+
+            if self.path == "/langsmith/sync-results":
+                try:
+                    self.send_json(200, sync_results())
+                except Exception as exc:
+                    log_event("ERREUR", f"[LANGSMITH] Synchronisation résultats : {exc}")
+                    self.send_json(503, {"error": str(exc)})
+                return
+
             self.send_json(200, dispatch(self.path, payload, role == "admin"))
         except AuthForbiddenError:
             self.send_json(403, {"error": "Accès interdit."})
@@ -511,6 +538,8 @@ def run_portal() -> None:
         f"results_dir={'OK (' + results_info + ')' if writable else 'ERREUR: ' + results_info} | "
         f"résultats={results_status}",
     )
+    if settings.langsmith_configured:
+        log_event("LANGSMITH", f"URL configurée : {get_configured_project_url()}")
     ThreadingHTTPServer((settings.bind_host, settings.port), PortalHandler).serve_forever()
 
 
