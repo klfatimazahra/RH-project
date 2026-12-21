@@ -1,0 +1,30 @@
+name: lumen_projet_RH
+
+services:
+  portail:
+    build: .
+    ports:
+      - "127.0.0.1:8082:8080"
+    restart: unless-stopped
+    volumes:
+      - rhdata:/data
+    # Load variables from Lumen/.env if present (never crash if missing).
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-llama-3.1-8b-instant}
+      GROQ_TEMPERATURE: ${GROQ_TEMPERATURE:-0}
+      GROQ_MAX_TOKENS: ${GROQ_MAX_TOKENS:-512}
+      GROQ_TIMEOUT: ${GROQ_TIMEOUT:-45}
+      PROMPT_VERSION: ${PROMPT_VERSION:-2}
+      DATABASE: /data/lumen.db
+      BIND: 0.0.0.0
+      PORT: 8080
+      RH_EMPLOYEE: ${RH_EMPLOYEE:-}
+      RH_ADMIN: ${RH_ADMIN:-}
+      RH_KEY: ${RH_KEY:-}
+
+volumes:
+  rhdata: {}

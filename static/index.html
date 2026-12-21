@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="fr">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lumen • Espace RH</title>
+<link rel="stylesheet" href="/ui.css">
+
+<body class="signedOut">
+    <section id="login" hidden>
+        <form onsubmit="signIn(event)">
+            <div class="wordmark">✦ &nbsp; Lumen</div>
+            <h1>Connexion</h1>
+            <p>Utilisez vos identifiants pour accéder à votre espace.</p><label>Identifiant<input name="login"
+                    autocomplete="username" required placeholder="Votre identifiant"></label><label>Mot de passe<input
+                    type="password" name="password" autocomplete="current-password" required
+                    placeholder="Votre mot de passe"></label>
+            <div id="errorLogin" role="alert"></div><button class="btn">Se connecter</button>
+            <footer>Atelier Lumen &nbsp; • &nbsp; Ressources humaines</footer>
+        </form>
+    </section>
+    <aside id="nav"></aside>
+    <main>
+        <header id="topbar"></header>
+        <div id="view"></div>
+    </main>
+    <dialog id="modal"></dialog>
+    <div id="toast" role="status"></div>
+    <script src="/ui.js"></script>
+</body>
+
+</html>
