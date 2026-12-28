@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import time
+import logging
 from typing import Any
 
 from config import Settings, load_settings, require_groq_key
@@ -77,16 +78,13 @@ class GroqClient:
             ) from exc
         self._client = Groq(api_key=api_key, timeout=timeout)
 
-    def _call_json(self, system_prompt: str, user_prompt: str) -> str:
+    def _call_json(self, system_prompt: str, user_prompt: str, history: list[dict[str, Any]] | None = None) -> str:
         kwargs: dict[str, Any] = {
             "model": self.model,
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
             "response_format": {"type": "json_object"},
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
+            "messages": [{"role": "system", "content": system_prompt}, *(history or []), {"role": "user", "content": user_prompt}],
             **_model_extra_kwargs(self.model),
         }
         response = self._client.chat.completions.create(**kwargs)
@@ -102,12 +100,12 @@ class GroqClient:
             raise GroqAPIError("Groq returned an empty response.")
         return content
 
-    def generate_json(self, system_prompt: str, user_prompt: str) -> dict[str, Any]:
+    def generate_json(self, system_prompt: str, user_prompt: str, history: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         """Request a JSON object from Groq, retrying transient 429 rate limits."""
         last_error: Exception | None = None
         for attempt in range(self.max_retries + 1):
             try:
-                return _parse_json_object(self._call_json(system_prompt, user_prompt))
+                return _parse_json_object(self._call_json(system_prompt, user_prompt, history))
             except Exception as exc:
                 last_error = exc
                 if _is_rate_limit_error(exc) and attempt < self.max_retries:
@@ -115,6 +113,93 @@ class GroqClient:
                     continue
                 raise GroqAPIError(f"Groq API call failed (model={self.model}): {exc}") from exc
         raise GroqAPIError(f"Groq API call exhausted retries: {last_error}")
+
+    def run_agent_with_tools(self, messages: list[dict[str, Any]], mcp_tools: list[dict[str, Any]], call_tool_fn, max_steps: int = 6) -> dict[str, Any]:
+        """Run MCP tool calls, then convert the final plain-text answer once to JSON."""
+        from nodes.response_schema import normalize_response
+        logger = logging.getLogger(__name__)
+        tools = [{"type": "function", "function": {"name": t.get("name"), "description": t.get("description", ""), "parameters": t.get("inputSchema", t.get("parameters", {"type": "object", "properties": {}}))}} for t in mcp_tools]
+        allowed = {item.get("name") for item in mcp_tools}
+        current = list(messages)
+        tool_sections: list[int] = []
+
+        def plain_answer_to_json(answer: str) -> dict[str, Any]:
+            try:
+                raw = _parse_json_object(answer)
+                if any(key in raw for key in ("reponse", "response", "answer", "message")):
+                    return normalize_response(raw)
+            except GroqAPIError:
+                pass
+            repair_prompt = (
+                "Transforme la réponse suivante en JSON strict. Réponds uniquement avec les clés "
+                "reponse (texte non vide), section_citee (entier 0 à 4) et confiance (nombre 0 à 1). "
+                "La section doit être un entier de la politique, sans sous-section.\n"
+                f"Question et contexte : {current[-1].get('content', '')}\n"
+                f"Réponse de l'agent : {answer}\nSections récupérées : {tool_sections}"
+            )
+            repaired = self.generate_json(
+                "Tu convertis une réponse RH française en JSON structuré, sans ajouter d'information.",
+                repair_prompt,
+            )
+            return normalize_response(repaired, fallback_section=tool_sections[-1] if tool_sections else 0)
+
+        def pseudo_tool_payload(error: Exception) -> dict[str, Any] | None:
+            body = getattr(error, "body", None)
+            if isinstance(body, dict): failed = body.get("failed_generation", "")
+            else: failed = str(body or error)
+            if isinstance(failed, dict): payload = failed
+            else:
+                try: payload = json.loads(str(failed))
+                except (TypeError, json.JSONDecodeError):
+                    match = re.search(r"\{.*\}", str(failed), re.DOTALL)
+                    try: payload = json.loads(match.group(0)) if match else {}
+                    except json.JSONDecodeError: payload = {}
+            name = payload.get("name") if isinstance(payload, dict) else ""
+            args = payload.get("arguments", payload) if isinstance(payload, dict) else {}
+            if isinstance(args, str):
+                try: args = json.loads(args)
+                except json.JSONDecodeError: args = {}
+            if name == "json" or any(key in args for key in ("reponse", "response", "answer", "message")):
+                return args if isinstance(args, dict) else None
+            return None
+
+        for _ in range(max_steps):
+            try:
+                response = self._client.chat.completions.create(
+                    model=self.model, messages=current, tools=tools, tool_choice="auto",
+                    temperature=self.temperature, max_tokens=self.max_tokens, **_model_extra_kwargs(self.model)
+                )
+            except Exception as exc:
+                payload = pseudo_tool_payload(exc)
+                if payload is not None:
+                    return normalize_response(payload)
+                if getattr(exc, "body", None) and "tool_use_failed" in str(getattr(exc, "body", "")):
+                    current.append({"role": "user", "content": "Aucun outil nommé par erreur n'existe. Réponds maintenant en texte clair, sans appel d'outil."})
+                    response = self._client.chat.completions.create(model=self.model, messages=current, temperature=self.temperature, max_tokens=self.max_tokens, **_model_extra_kwargs(self.model))
+                    return plain_answer_to_json(response.choices[0].message.content or "")
+                raise
+            msg = response.choices[0].message
+            calls = getattr(msg, "tool_calls", None) or []
+            current.append({"role": "assistant", "content": msg.content or "", "tool_calls": [{"id": c.id, "type": "function", "function": {"name": c.function.name, "arguments": c.function.arguments}} for c in calls]})
+            if not calls:
+                return plain_answer_to_json(msg.content or "")
+            for call in calls:
+                name = call.function.name
+                if name not in allowed:
+                    current.append({"role": "user", "content": f"Outil inconnu {name!r}. Réponds en texte clair sans outil."})
+                    response = self._client.chat.completions.create(model=self.model, messages=current, temperature=self.temperature, max_tokens=self.max_tokens, **_model_extra_kwargs(self.model))
+                    return plain_answer_to_json(response.choices[0].message.content or "")
+                try:
+                    try: args = json.loads(call.function.arguments or "{}")
+                    except (TypeError, json.JSONDecodeError): args = {"_parse_error": "arguments JSON invalide"}
+                    result = call_tool_fn(name, args if isinstance(args, dict) else {})
+                except Exception as exc: result = {"error": f"{type(exc).__name__}: {exc}"}
+                if isinstance(result, dict):
+                    section = result.get("section_num", result.get("section_citee"))
+                    if isinstance(section, int) and 0 <= section <= 4: tool_sections.append(section)
+                logger.info("MCP tool=%s result=%s", name, json.dumps(result, ensure_ascii=False, default=str)[:500])
+                current.append({"role": "tool", "tool_call_id": call.id, "content": json.dumps(result, ensure_ascii=False, default=str)})
+        raise GroqAPIError("Groq agent reached the maximum number of tool-calling steps.")
 
     def choose_option(self, prompt: str, options: list[str]) -> str:
         """Ask Groq to pick one option from `options` under JSON key `choix`."""

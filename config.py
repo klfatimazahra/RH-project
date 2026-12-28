@@ -18,12 +18,21 @@ DOCS_DIR: Path = BASE_DIR / "docs"
 MESURES_DIR: Path = BASE_DIR / "mesures"
 RESULTATS_DIR: Path = BASE_DIR / "resultats"
 
-POLICY_PATH: Path = DATA_DIR / "politique.txt"
-BALANCES_PATH: Path = DATA_DIR / "soldes.csv"
-HOLIDAYS_PATH: Path = DATA_DIR / "jours_feries.csv"
+DATABASE: Path = Path(os.getenv("DATABASE", str(BASE_DIR / "lumen.db")))
+POLICY_PATH: Path = Path(os.getenv("POLICY_PATH", str(DATA_DIR / "politique.txt")))
+BALANCES_PATH: Path = Path(os.getenv("BALANCES_PATH", str(DATA_DIR / "soldes.csv")))
+HOLIDAYS_PATH: Path = Path(os.getenv("HOLIDAYS_PATH", str(DATA_DIR / "jours_feries.csv")))
 CASES_PATH: Path = DATA_DIR / "cas.csv"
 
-DEFAULT_GROQ_MODEL: str = "llama-3.1-8b-instant"
+_DEFAULT_DATABASE_PATH = Path(os.getenv("DATABASE", "").strip() or (BASE_DIR / "lumen.db"))
+RAG_INDEX_PATH: Path = Path(
+    os.getenv("RAG_INDEX_PATH", str(_DEFAULT_DATABASE_PATH.parent / "rag_index.json"))
+)
+DB_EXPORT_DIR: Path = Path(
+    os.getenv("DB_EXPORT_DIR", str(_DEFAULT_DATABASE_PATH.parent / "exports"))
+)
+
+DEFAULT_GROQ_MODEL: str = "openai/gpt-oss-20b"
 DEFAULT_JUDGE_MODEL: str = "openai/gpt-oss-120b"
 EVAL_MODELS: tuple[str, ...] = ("openai/gpt-oss-20b", "qwen/qwen3.8-27b")
 _PLACEHOLDER_PREFIXES: tuple[str, ...] = ("your_", "replace_", "changeme")
@@ -105,7 +114,7 @@ def load_settings() -> Settings:
         groq_model=os.getenv("GROQ_MODEL", DEFAULT_GROQ_MODEL).strip() or DEFAULT_GROQ_MODEL,
         judge_model=os.getenv("JUDGE_MODEL", DEFAULT_JUDGE_MODEL).strip() or DEFAULT_JUDGE_MODEL,
         groq_temperature=_parse_float("GROQ_TEMPERATURE", 0.0, minimum=0.0, maximum=2.0),
-        groq_max_tokens=_parse_int("GROQ_MAX_TOKENS", 800, minimum=1, maximum=8192),
+        groq_max_tokens=_parse_int("GROQ_MAX_TOKENS", 1024, minimum=1, maximum=8192),
         groq_timeout=_parse_int("GROQ_TIMEOUT", 45, minimum=5, maximum=300),
         prompt_version=_parse_int("PROMPT_VERSION", 2, minimum=1, maximum=2),
         langsmith_api_key=os.getenv("LANGSMITH_API_KEY") or None,

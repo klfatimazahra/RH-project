@@ -12,6 +12,8 @@ from graph.hr_workflow import build_hr_workflow
 from llm.llm_provider import GroqAPIError, MissingAPIKeyError
 from nodes.response_schema import format_answer
 from tools.tool_registry import ToolBundle, create_all_tools
+from server.database import connect_db, fetch_chat_history, export_db_snapshot
+from console_logger import unwrap_exception_group
 
 settings: Settings = load_settings()
 tools: ToolBundle = create_all_tools()
@@ -21,24 +23,23 @@ workflow = build_hr_workflow(tools=tools, settings=settings)
 def handle_api_payload(data: dict[str, Any]) -> dict[str, Any]:
     """Handle a `/question` request payload (confirmation token or new question)."""
     if "token" in data:
-        outcome = tools.request_store.resolve_draft(
-            str(data["token"]),
-            confirmed=data.get("confirmer") is True,
-        )
-        return format_answer({"route": "action"}, outcome["message"], 4, 1.0)
+        outcome = tools.mcp_client.call_tool("resolve_request_draft", {"emp_id": str(data.get("emp", "E01")), "token": str(data["token"]), "confirmed": data.get("confirmer") is True})
+        return workflow.invoke({"q": json.dumps(outcome, ensure_ascii=False), "emp": str(data.get("emp", "E01")), "thread": str(data.get("thread", "default")), "history": []})
 
     question_text = str(data.get("question", "")).strip()
     if not question_text:
         raise ValueError("Question must not be empty.")
 
-    return workflow.invoke(
-        {
+    emp, thread = str(data.get("emp", "E01")), str(data.get("thread", "default"))
+    with connect_db(settings.database_path) as conn:
+        history = fetch_chat_history(conn, emp, thread)
+    result = workflow.invoke({
             "q": question_text,
-            "use_llm": bool(data.get("use_llm", False)),
-            "version": int(data.get("version", settings.prompt_version)),
-            "rag": bool(data.get("rag", False)),
-        }
-    )
+            "emp": emp, "thread": thread, "history": history,
+        })
+    with connect_db(settings.database_path) as conn:
+        conn.execute("INSERT INTO chat VALUES(NULL,?,?,?,?)", (emp, thread, question_text, json.dumps(result, ensure_ascii=False))); export_db_snapshot(conn)
+    return result
 
 
 class APIHandler(BaseHTTPRequestHandler):
@@ -86,8 +87,10 @@ class APIHandler(BaseHTTPRequestHandler):
         except GroqAPIError as exc:
             self.send_json(502, {"reponse": f"Groq indisponible : {exc}"})
             return
-        except Exception:
-            self.send_json(400, {"reponse": "Entrée invalide ou confirmation expirée."})
+        except Exception as exc:
+            leaves = unwrap_exception_group(exc)
+            detail = "; ".join(f"{item['type']}: {item['message']}" for item in leaves)
+            self.send_json(500, {"reponse": detail or "Entrée invalide ou confirmation expirée."})
             return
         self.send_json(200, result)
 

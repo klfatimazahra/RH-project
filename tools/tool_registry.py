@@ -10,6 +10,7 @@ from tools.hr_requests import HRRequestStore
 from tools.leave_balance import get_leave_balance
 from tools.policy_retriever import load_policy, retrieve_passages, section_sentences
 from tools.work_calendar import load_holidays, validate_request_rules, working_days
+from tools.mcp_client import MCPClient
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,7 @@ class ToolBundle:
     section_sentences: Callable[[int], list[tuple[int, str]]]
     working_days: Callable[[Any, Any], list[Any]]
     validate_request_rules: Callable[..., None]
+    mcp_client: MCPClient | None = None
 
 
 def _build_leave_balance_tool() -> Callable[[str], int]:
@@ -89,4 +91,5 @@ def create_all_tools(draft_ttl_seconds: int = 600) -> ToolBundle:
         section_sentences=create_tool("section_sentences", policy=(policy_text, policy_sections)),
         working_days=calendar_tools["working_days"],
         validate_request_rules=calendar_tools["validate_request_rules"],
+        mcp_client=MCPClient(),
     )

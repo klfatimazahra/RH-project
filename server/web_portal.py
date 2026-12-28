@@ -17,16 +17,16 @@ from threading import Lock
 from typing import Any
 
 from config import EVAL_MODELS, MESURES_DIR, RESULTATS_DIR, STATIC_DIR, Settings, load_settings
-from console_logger import log_event
+from console_logger import log_event, unwrap_exception_group
 from evaluation.judge import CALIBRATION_FILE, run_calibration
 from evaluation.langsmith_sync import get_configured_project_url, get_langsmith_status, sync_datasets, sync_results
 from evaluation.runner import run_matrix
 from evaluation.store import check_results_writable, get_results_dir, load_calibration, load_experiments
 from graph.hr_workflow import build_hr_workflow
 from llm.llm_provider import GroqAPIError, MissingAPIKeyError
-from nodes.response_schema import format_answer
+from nodes.response_schema import format_answer, normalize_response
 from server.api_server import APIHandler
-from server.database import connect_db, fetch_rows, init_db
+from server.database import connect_db, fetch_rows, init_db, fetch_chat_history, export_db_snapshot
 from tools.tool_registry import ToolBundle, create_all_tools
 
 settings: Settings = load_settings()
@@ -209,52 +209,37 @@ def dispatch(route: str, payload: dict[str, Any], is_admin: bool = False) -> dic
             logged_question = str(payload.get("question", "")).strip()
             _require(0 < len(logged_question) <= 600, "Saisissez une question courte.")
 
-            use_llm = bool(payload.get("use_llm", False))
-            version = int(payload.get("version", settings.prompt_version))
-            _require(version in (1, 2), "Version de prompt invalide (1 ou 2).")
-            use_rag = payload.get("rag") is True
-
             started = time.perf_counter()
+            history = fetch_chat_history(conn, employee_id, thread)
             result = workflow.invoke(
                 {
                     "q": logged_question,
-                    "use_llm": use_llm,
-                    "version": version,
-                    "rag": use_rag,
+                    "emp": employee_id,
+                    "thread": thread,
+                    "history": history,
                     "balance": current_employee()["balance"],
                 }
             )
+            result = {**result, **normalize_response(
+                result,
+                fallback_intention=result.get("route", "question"),
+                fallback_section=result.get("n", 0),
+            )}
             elapsed_ms = round(1000 * (time.perf_counter() - started), 1)
             log_event(
                 "CHAT",
                 f"user={employee_id} | q={logged_question[:60]!r} | intent={result.get('intention')} | "
                 f"section={result.get('section_citee')} | {elapsed_ms}ms",
             )
-            if "token" in result:
-                tok = result["token"]
-                draft = tools.request_store.pop_draft(tok)
-                if draft is not None:
-                    expiry, _, start_str, end_str = draft
-                    kind = result["section_citee"]
-                    days_count = _count_working_days(start_str, end_str)
-                    conn.execute("DELETE FROM drafts WHERE expires<?", (time.time(),))
-                    conn.execute(
-                        "INSERT INTO drafts VALUES(?,?,?,?,?,?)",
-                        (tok, employee_id, expiry, kind, start_str, end_str),
-                    )
-                    result["reponse"] += f" ({days_count} j ouvrés)"
-
-            if use_llm and result["intention"] == "question" and not result["reponse"].startswith("Votre solde"):
-                result["mode"] = f"Groq · {settings.groq_model} · V{version}"
-            else:
-                result["mode"] = "Règles et outils"
+            result["mode"] = f"Groq + MCP · {settings.groq_model}"
 
         if thread:
-            safe_reply = {k: v for k, v in result.items() if k != "token"}
+            safe_reply = {k: v for k, v in result.items() if k not in {"token", "history"}}
             conn.execute(
                 "INSERT INTO chat VALUES(NULL,?,?,?,?)",
                 (employee_id, thread, logged_question, json.dumps(safe_reply, ensure_ascii=False)),
             )
+        export_db_snapshot(conn)
         return result
 
 
@@ -508,8 +493,10 @@ class PortalHandler(APIHandler):
         except ValueError as exc:
             self.send_json(400, {"error": str(exc)[:180]})
         except Exception as exc:
-            log_event("ERREUR", f"POST {self.path} | {type(exc).__name__}: {exc}")
-            self.send_json(400, {"error": "Impossible de traiter la demande."})
+            leaves = unwrap_exception_group(exc)
+            detail = "; ".join(f"{item['type']}: {item['message']}" for item in leaves)
+            log_event("ERREUR", f"POST {self.path} | {detail}\n{leaves[0]['traceback'] if leaves else ''}")
+            self.send_json(500, {"error": detail or "Impossible de traiter la demande."})
 
 
 def run_portal() -> None:

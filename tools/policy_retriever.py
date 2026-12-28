@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import re
 import unicodedata
 from collections import Counter
 from pathlib import Path
 
-from config import POLICY_PATH
+from config import POLICY_PATH, RAG_INDEX_PATH
 
 # Synonym expansions improving lexical recall for French HR queries.
 _SYNONYMS: tuple[tuple[str, str], ...] = (
@@ -57,34 +59,17 @@ def retrieve_passages(
     sections: list[str],
     top_k: int = 2,
 ) -> list[tuple[int, str]]:
-    """Return the top_k (section_number, sentence) passages scored with BM25."""
-    docs: list[tuple[int, str]] = [
-        (section_idx, sentence)
-        for section_idx, content in enumerate(sections)
-        if section_idx > 0
-        for sentence in re.split(r"(?<=\.)\s+", content.strip().split("\n", 1)[1])
-        if sentence.strip()
-    ]
-    if not docs:
-        return []
-
-    term_bags = [Counter(_tokenize(text)) for _, text in docs]
-    avg_len = sum(sum(bag.values()) for bag in term_bags) / len(term_bags)
-    doc_freq = Counter(word for bag in term_bags for word in bag)
-    query_tokens = _tokenize(query)
-
-    def bm25_score(bag: Counter[str]) -> float:
-        doc_len = sum(bag.values())
-        return sum(
-            math.log(1 + (len(term_bags) - doc_freq[w] + 0.5) / (doc_freq[w] + 0.5))
-            * bag[w]
-            * 2.2
-            / (bag[w] + 1.2 * (0.25 + 0.75 * doc_len / (avg_len or 1.0)))
-            for w in query_tokens
-        )
-
-    scored = sorted(zip(map(bm25_score, term_bags), docs), key=lambda item: -item[0])
-    return [doc for score, doc in scored[:top_k] if score > 0]
+    """Return cosine-ranked section chunks using a pure-Python TF-IDF index."""
+    text = "\n".join(sections)
+    chunks = re.split(r"(?m)(?=^\d\.\s)", text)
+    docs = [(i, c.strip()) for i, c in enumerate(chunks) if re.match(r"^\d\.\s", c.strip())]
+    q = Counter(_tokenize(query)); scored = []
+    for num, content in docs:
+        d = Counter(_tokenize(content)); dot = sum(q[t] * d[t] for t in q)
+        denom = math.sqrt(sum(v*v for v in q.values()) * sum(v*v for v in d.values())) or 1
+        score = dot / denom
+        if score > 0: scored.append((score, (num, content)))
+    return [item for _, item in sorted(scored, reverse=True)[:top_k]]
 
 
 def section_sentences(sections: list[str], section_num: int) -> list[tuple[int, str]]:
@@ -99,3 +84,32 @@ def section_sentences(sections: list[str], section_num: int) -> list[tuple[int, 
         for sentence in re.split(r"(?<=\.)\s+", body[1])
         if sentence.strip()
     ]
+
+
+# Persisted minimalist TF-IDF API used by the MCP server.  Defined last to keep
+# legacy evaluation imports loadable while making the live retrieval contract structured.
+def retrieve_policy(query: str, top_k: int = 2) -> list[dict[str, object]]:
+    text = POLICY_PATH.read_text(encoding="utf-8-sig")
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    chunks = []
+    for match in re.finditer(r"(?ms)^(\d)\.\s+([^\n]+)\n(.*?)(?=^\d\.\s|\Z)", text):
+        chunks.append({"section_num": int(match.group(1)), "title": match.group(2).strip(), "content": match.group(3).strip()})
+    bags = [Counter(_tokenize(c["title"] + " " + c["content"])) for c in chunks]
+    cached = {}
+    try:
+        cached = json.loads(RAG_INDEX_PATH.read_text(encoding="utf-8"))
+        if cached.get("sha256") == digest and cached.get("chunks") == chunks:
+            bags = [Counter({str(k): int(v) for k, v in item.items()}) for item in cached.get("bags", [])]
+    except (FileNotFoundError, OSError, json.JSONDecodeError, TypeError, ValueError):
+        pass
+    if not RAG_INDEX_PATH.exists() or not bags or cached.get("sha256") != digest:
+        RAG_INDEX_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = RAG_INDEX_PATH.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"sha256": digest, "chunks": chunks, "bags": [dict(b) for b in bags]}, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(RAG_INDEX_PATH)
+    q = Counter(_tokenize(query)); qn = math.sqrt(sum(v*v for v in q.values())) or 1
+    scored = []
+    for chunk, bag in zip(chunks, bags):
+        score = sum(q[t] * bag[t] for t in q) / (qn * (math.sqrt(sum(v*v for v in bag.values())) or 1))
+        scored.append({**chunk, "score": round(score, 6)})
+    return sorted(scored, key=lambda x: x["score"], reverse=True)[:top_k]

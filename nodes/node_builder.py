@@ -10,9 +10,25 @@ from nodes.action_handler import create_action_node
 from nodes.intent_classifier import classify_intent
 from nodes.question_responder import create_question_node
 from nodes.scope_refusal import refuse_out_of_scope
+from nodes.response_schema import normalize_response
 from tools.tool_registry import ToolBundle
+import json
+from prompts.prompt_templates import build_agent_system_prompt
 
 NodeCallable = Callable[[dict[str, Any]], dict[str, Any]]
+
+def _agent_node(tools: ToolBundle, get_groq_client: Callable[..., GroqClient], route: str) -> NodeCallable:
+    def handle(state: dict[str, Any]) -> dict[str, Any]:
+        client = get_groq_client()
+        history = state.get("history") or []
+        system = build_agent_system_prompt() + " Ne modifie jamais la base sauf pour créer un brouillon ou confirmer/annuler explicitement une demande."
+        messages = [{"role": "system", "content": system}, *history, {"role": "user", "content": f"Employé: {state.get('emp','E01')}\nDemande: {state.get('q','')}"}]
+        result = client.run_agent_with_tools(messages, tools.mcp_client.list_tools(), lambda name, args: tools.mcp_client.call_tool(name, args))
+        normalized = normalize_response(result, fallback_intention=route, fallback_section=state.get("n", 0))
+        normalized["intention"] = route
+        normalized["mode"] = f"Groq · {client.model}"
+        return {**state, **normalized}
+    return handle
 
 
 def build_nodes(
@@ -29,11 +45,7 @@ def build_nodes(
 
     return {
         "classer": classify_intent,
-        "question": create_question_node(
-            tools=tools,
-            get_groq_client=get_groq_client,
-            default_version=settings.prompt_version,
-        ),
-        "action": create_action_node(tools=tools, get_groq_client=get_groq_client),
-        "hors": refuse_out_of_scope,
+        "question": _agent_node(tools, get_groq_client, "question"),
+        "action": _agent_node(tools, get_groq_client, "action"),
+        "hors": lambda state: _agent_node(tools, get_groq_client, "hors")({**state, "q": "Réponds poliment en indiquant que cette demande est hors périmètre RH, sans inventer de politique."}),
     }
