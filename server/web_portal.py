@@ -15,6 +15,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock
 from typing import Any
+from urllib.parse import urlsplit
 
 from config import EVAL_MODELS, MESURES_DIR, RESULTATS_DIR, STATIC_DIR, Settings, load_settings
 from console_logger import log_event, unwrap_exception_group
@@ -23,7 +24,7 @@ from evaluation.langsmith_sync import get_configured_project_url, get_langsmith_
 from evaluation.runner import run_matrix
 from evaluation.store import check_results_writable, get_results_dir, load_calibration, load_experiments
 from graph.hr_workflow import build_hr_workflow
-from llm.llm_provider import GroqAPIError, MissingAPIKeyError
+from llm.llm_provider import GroqAPIError, MissingAPIKeyError, create_groq_client
 from nodes.response_schema import format_answer, normalize_response
 from server.api_server import APIHandler
 from server.database import connect_db, fetch_rows, init_db, fetch_chat_history, export_db_snapshot
@@ -176,35 +177,19 @@ def dispatch(route: str, payload: dict[str, Any], is_admin: bool = False) -> dic
         thread = str(payload.get("thread", ""))[:60]
 
         if "token" in payload:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT * FROM drafts WHERE token=? AND emp=?",
-                (payload["token"], employee_id),
-            ).fetchone()
-            _require(row and time.time() < row["expires"], "Confirmation expirée ou déjà utilisée.")
-            conn.execute("DELETE FROM drafts WHERE token=?", (payload["token"],))
-
-            logged_question = "Annuler"
-            message = "Demande annulée."
-            if payload.get("confirmer") is True:
-                logged_question = "Confirmer"
-                start_str, end_str, kind = row["start"], row["end"], int(row["kind"])
-                days_count = _count_working_days(start_str, end_str)
-                tools.validate_request_rules(conn, employee_id, kind, start_str, end_str)
-                _require(start_str >= date.today().isoformat(), "Choisissez une période à venir.")
-                overlap = conn.execute(
-                    "SELECT 1 FROM req WHERE emp=? AND status IN ('Acceptée','En attente') "
-                    "AND start<=? AND end>=?",
-                    (employee_id, end_str, start_str),
-                ).fetchone()
-                _require(not overlap, "Cette période chevauche une demande existante.")
-                _require(kind == 2 or days_count <= current_employee()["balance"], "Solde insuffisant.")
-                req_id = conn.execute(
-                    "INSERT INTO req VALUES(NULL,?,?,?,?,'En attente',?)",
-                    (employee_id, kind, start_str, end_str, days_count),
-                ).lastrowid
-                message = f"Demande RH-{req_id:03d} enregistrée. Elle attend la validation du service RH."
-            result = format_answer({"route": "action"}, message, 4, 1.0)
+            logged_question = "Confirmer" if payload.get("confirmer") is True else "Annuler"
+            outcome = tools.mcp_client.call_tool(
+                "resolve_request_draft",
+                {"emp_id": employee_id, "token": str(payload["token"]), "confirmed": payload.get("confirmer") is True},
+            )
+            client = create_groq_client(settings=settings)
+            raw = client.generate_json(
+                "Réponds en français à partir du résultat d'une opération RH. Ne mentionne jamais le token interne et n'utilise pas de Markdown. Retourne reponse, section_citee et confiance.",
+                json.dumps(outcome, ensure_ascii=False),
+            )
+            result = normalize_response({**raw, "intention": "action", "section_citee": 4}, fallback_intention="action", fallback_section=4)
+            result["draft"] = None
+            result["resolved"] = outcome
         else:
             logged_question = str(payload.get("question", "")).strip()
             _require(0 < len(logged_question) <= 600, "Saisissez une question courte.")
@@ -232,6 +217,9 @@ def dispatch(route: str, payload: dict[str, Any], is_admin: bool = False) -> dic
                 f"section={result.get('section_citee')} | {elapsed_ms}ms",
             )
             result["mode"] = f"Groq + MCP · {settings.groq_model}"
+
+        result["thread"] = thread
+        result.setdefault("draft", result.get("pending_draft"))
 
         if thread:
             safe_reply = {k: v for k, v in result.items() if k not in {"token", "history"}}
@@ -271,7 +259,8 @@ class PortalHandler(APIHandler):
         self.cookie_out = f"lumen={new_sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}"
 
     def do_GET(self) -> None:
-        if self.path == "/langsmith/status":
+        request_path = urlsplit(self.path).path
+        if request_path == "/langsmith/status":
             if self._get_session_role() != "admin":
                 self.send_json(403, {"error": "Accès interdit."})
                 return
@@ -281,10 +270,10 @@ class PortalHandler(APIHandler):
                 log_event("ERREUR", f"[LANGSMITH] Statut : {exc}")
                 self.send_json(200, {"status": "error", "error": str(exc)})
             return
-        if self.path == "/admin.js" and self._get_session_role() != "admin":
+        if request_path == "/admin.js" and self._get_session_role() != "admin":
             self.send_json(403, {"error": "Accès interdit."})
             return
-        filename = _STATIC_FILES.get(self.path)
+        filename = _STATIC_FILES.get(request_path)
         if not filename:
             self.send_json(404, {"error": "Page introuvable."})
             return

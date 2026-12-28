@@ -9,8 +9,8 @@ from typing import Any
 
 from config import STATIC_DIR, Settings, load_settings
 from graph.hr_workflow import build_hr_workflow
-from llm.llm_provider import GroqAPIError, MissingAPIKeyError
-from nodes.response_schema import format_answer
+from llm.llm_provider import GroqAPIError, MissingAPIKeyError, create_groq_client
+from nodes.response_schema import format_answer, normalize_response
 from tools.tool_registry import ToolBundle, create_all_tools
 from server.database import connect_db, fetch_chat_history, export_db_snapshot
 from console_logger import unwrap_exception_group
@@ -23,8 +23,13 @@ workflow = build_hr_workflow(tools=tools, settings=settings)
 def handle_api_payload(data: dict[str, Any]) -> dict[str, Any]:
     """Handle a `/question` request payload (confirmation token or new question)."""
     if "token" in data:
-        outcome = tools.mcp_client.call_tool("resolve_request_draft", {"emp_id": str(data.get("emp", "E01")), "token": str(data["token"]), "confirmed": data.get("confirmer") is True})
-        return workflow.invoke({"q": json.dumps(outcome, ensure_ascii=False), "emp": str(data.get("emp", "E01")), "thread": str(data.get("thread", "default")), "history": []})
+        emp, thread = str(data.get("emp", "E01")), str(data.get("thread", "default"))
+        outcome = tools.mcp_client.call_tool("resolve_request_draft", {"emp_id": emp, "token": str(data["token"]), "confirmed": data.get("confirmer") is True})
+        raw = create_groq_client(settings=settings).generate_json(
+            "Réponds en français à partir de ce résultat RH. Ne mentionne jamais le token interne et n'utilise pas de Markdown. Retourne reponse, section_citee et confiance.",
+            json.dumps(outcome, ensure_ascii=False),
+        )
+        return {**normalize_response({**raw, "intention": "action", "section_citee": 4}, fallback_intention="action", fallback_section=4), "draft": None, "thread": thread, "resolved": outcome}
 
     question_text = str(data.get("question", "")).strip()
     if not question_text:
@@ -37,6 +42,7 @@ def handle_api_payload(data: dict[str, Any]) -> dict[str, Any]:
             "q": question_text,
             "emp": emp, "thread": thread, "history": history,
         })
+    result.setdefault("draft", result.get("pending_draft")); result["thread"] = thread
     with connect_db(settings.database_path) as conn:
         conn.execute("INSERT INTO chat VALUES(NULL,?,?,?,?)", (emp, thread, question_text, json.dumps(result, ensure_ascii=False))); export_db_snapshot(conn)
     return result

@@ -24,9 +24,19 @@ def _agent_node(tools: ToolBundle, get_groq_client: Callable[..., GroqClient], r
         system = build_agent_system_prompt() + " Ne modifie jamais la base sauf pour créer un brouillon ou confirmer/annuler explicitement une demande."
         messages = [{"role": "system", "content": system}, *history, {"role": "user", "content": f"Employé: {state.get('emp','E01')}\nDemande: {state.get('q','')}"}]
         result = client.run_agent_with_tools(messages, tools.mcp_client.list_tools(), lambda name, args: tools.mcp_client.call_tool(name, args))
+        draft = result.get("draft") if isinstance(result, dict) else None
         normalized = normalize_response(result, fallback_intention=route, fallback_section=state.get("n", 0))
         normalized["intention"] = route
         normalized["mode"] = f"Groq · {client.model}"
+        if isinstance(draft, dict) and draft.get("token"):
+            label = str(draft.get("label", "demande RH"))
+            start = str(draft.get("start_date", "")); end = str(draft.get("end_date", ""))
+            days = draft.get("working_days", "")
+            period = start if start == end else f"{start} au {end}"
+            normalized["reponse"] = f"Brouillon créé pour {label}, du {period}, soit {days} jour(s) ouvré(s). Cliquez sur Confirmer ou Annuler."
+            normalized["draft"] = draft
+            normalized["pending_draft"] = draft
+            normalized["token"] = draft["token"]
         return {**state, **normalized}
     return handle
 

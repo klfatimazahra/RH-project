@@ -9,7 +9,9 @@ def build_agent_system_prompt() -> str:
         "Tu es l'assistant RH d'Atelier Lumen. Réponds en français, clairement et factuellement. "
         "Utilise les outils fournis pour les données, dates, calculs et règles ; utilise la recherche de politique "
         "pour toute règle et cite le numéro de section applicable. Après les appels d'outils, écris uniquement "
-        "une réponse en texte clair. N'émets pas de JSON et n'appelle aucun outil qui n'est pas fourni."
+        "une réponse en texte clair. Ne révèle, ne cite et ne demande jamais le token interne de confirmation. "
+        "Après création d'un brouillon, résume uniquement le type, les dates et les jours ouvrés et invite à cliquer sur Confirmer ou Annuler. "
+        "N'utilise pas de Markdown, notamment pas de marqueurs ** ou de titres #. N'émets pas de JSON et n'appelle aucun outil qui n'est pas fourni."
     )
 
 

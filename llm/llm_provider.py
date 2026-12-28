@@ -21,17 +21,40 @@ class MissingAPIKeyError(GroqAPIError):
 
 def _parse_json_object(raw_text: str) -> dict[str, Any]:
     """Parse a JSON object from Groq output, stripping optional markdown code fences."""
-    cleaned = raw_text.strip()
+    cleaned = re.sub(r"<think>.*?</think>", "", str(raw_text or ""), flags=re.IGNORECASE | re.DOTALL).strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"\s*```$", "", cleaned)
     try:
-        parsed = json.loads(cleaned)
+        decoder = json.JSONDecoder()
+        start = cleaned.find("{")
+        parsed, _ = decoder.raw_decode(cleaned[start:]) if start >= 0 else (None, 0)
+        if not isinstance(parsed, dict): raise json.JSONDecodeError("object expected", cleaned, 0)
     except json.JSONDecodeError as exc:
         raise GroqAPIError(f"Groq returned invalid JSON: {exc}") from exc
     if not isinstance(parsed, dict):
         raise GroqAPIError(f"Expected a JSON object from Groq, got {type(parsed).__name__}.")
     return parsed
+
+
+def _validated_json_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    cleaned: list[dict[str, Any]] = []
+    for message in messages:
+        if not isinstance(message, dict): raise GroqAPIError("Each Groq message must be an object.")
+        role = message.get("role")
+        if role not in {"system", "user", "assistant", "tool"}: raise GroqAPIError(f"Invalid Groq message role: {role!r}")
+        allowed = {"role", "content"} | ({"tool_calls"} if role == "assistant" else set()) | ({"tool_call_id", "name"} if role == "tool" else set())
+        item = {key: value for key, value in message.items() if key in allowed}
+        if role != "assistant" or not item.get("tool_calls"):
+            item["content"] = str(item.get("content", ""))
+        cleaned.append(item)
+    for index, message in enumerate(cleaned):
+        if message["role"] == "tool" and not any(
+            previous.get("role") == "assistant" and any(call.get("id") == message.get("tool_call_id") for call in previous.get("tool_calls", []))
+            for previous in cleaned[:index]
+        ):
+            raise GroqAPIError("Orphan tool message without a matching tool call.")
+    return cleaned
 
 
 def _is_rate_limit_error(exc: Exception) -> bool:
@@ -79,12 +102,15 @@ class GroqClient:
         self._client = Groq(api_key=api_key, timeout=timeout)
 
     def _call_json(self, system_prompt: str, user_prompt: str, history: list[dict[str, Any]] | None = None) -> str:
+        messages = _validated_json_messages([{"role": "system", "content": system_prompt}, *(history or []), {"role": "user", "content": user_prompt}])
+        if "json" not in " ".join(str(message.get("content", "")) for message in messages).lower():
+            messages[0]["content"] += "\nRéponds uniquement avec un objet JSON valide."
         kwargs: dict[str, Any] = {
             "model": self.model,
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
             "response_format": {"type": "json_object"},
-            "messages": [{"role": "system", "content": system_prompt}, *(history or []), {"role": "user", "content": user_prompt}],
+            "messages": messages,
             **_model_extra_kwargs(self.model),
         }
         response = self._client.chat.completions.create(**kwargs)
@@ -96,6 +122,10 @@ class GroqClient:
                 "total_tokens": int(getattr(usage, "total_tokens", 0) or 0),
             }
         content = response.choices[0].message.content
+        if not str(content or "").strip() or getattr(response.choices[0], "finish_reason", None) == "length":
+            kwargs["max_tokens"] = max(self.max_tokens * 2, 1536)
+            response = self._client.chat.completions.create(**kwargs)
+            content = response.choices[0].message.content
         if not content:
             raise GroqAPIError("Groq returned an empty response.")
         return content
@@ -108,6 +138,15 @@ class GroqClient:
                 return _parse_json_object(self._call_json(system_prompt, user_prompt, history))
             except Exception as exc:
                 last_error = exc
+                body = getattr(exc, "body", None)
+                if isinstance(body, dict): body = body.get("error", body)
+                if isinstance(body, dict) and body.get("code") == "json_validate_failed":
+                    failed = body.get("failed_generation", "")
+                    try: return _parse_json_object(failed)
+                    except GroqAPIError:
+                        messages = _validated_json_messages([{"role": "system", "content": system_prompt + "\nJSON"}, *(history or []), {"role": "user", "content": user_prompt}])
+                        response = self._client.chat.completions.create(model=self.model, messages=messages, temperature=self.temperature, max_tokens=max(self.max_tokens, 1024), **_model_extra_kwargs(self.model))
+                        return _parse_json_object(response.choices[0].message.content or "")
                 if _is_rate_limit_error(exc) and attempt < self.max_retries:
                     time.sleep(min(60, 2 ** (attempt + 1)))
                     continue
@@ -122,12 +161,19 @@ class GroqClient:
         allowed = {item.get("name") for item in mcp_tools}
         current = list(messages)
         tool_sections: list[int] = []
+        pending_draft: dict[str, Any] | None = None
+        draft_resolved = False
+
+        def with_draft(result: dict[str, Any]) -> dict[str, Any]:
+            if pending_draft and not draft_resolved:
+                result["draft"] = pending_draft
+            return result
 
         def plain_answer_to_json(answer: str) -> dict[str, Any]:
             try:
                 raw = _parse_json_object(answer)
                 if any(key in raw for key in ("reponse", "response", "answer", "message")):
-                    return normalize_response(raw)
+                    return with_draft(normalize_response(raw))
             except GroqAPIError:
                 pass
             repair_prompt = (
@@ -137,11 +183,14 @@ class GroqClient:
                 f"Question et contexte : {current[-1].get('content', '')}\n"
                 f"Réponse de l'agent : {answer}\nSections récupérées : {tool_sections}"
             )
-            repaired = self.generate_json(
-                "Tu convertis une réponse RH française en JSON structuré, sans ajouter d'information.",
-                repair_prompt,
-            )
-            return normalize_response(repaired, fallback_section=tool_sections[-1] if tool_sections else 0)
+            try:
+                repaired = self.generate_json(
+                    "Tu convertis une réponse RH française en JSON structuré, sans ajouter d'information.",
+                    repair_prompt,
+                )
+                return with_draft(normalize_response(repaired, fallback_section=tool_sections[-1] if tool_sections else 0))
+            except Exception:
+                return with_draft({"reponse": str(answer).strip() or "Réponse indisponible.", "section_citee": tool_sections[-1] if tool_sections else 0, "confiance": 0.8, "mode": "Groq"})
 
         def pseudo_tool_payload(error: Exception) -> dict[str, Any] | None:
             body = getattr(error, "body", None)
@@ -172,7 +221,7 @@ class GroqClient:
             except Exception as exc:
                 payload = pseudo_tool_payload(exc)
                 if payload is not None:
-                    return normalize_response(payload)
+                    return with_draft(normalize_response(payload))
                 if getattr(exc, "body", None) and "tool_use_failed" in str(getattr(exc, "body", "")):
                     current.append({"role": "user", "content": "Aucun outil nommé par erreur n'existe. Réponds maintenant en texte clair, sans appel d'outil."})
                     response = self._client.chat.completions.create(model=self.model, messages=current, temperature=self.temperature, max_tokens=self.max_tokens, **_model_extra_kwargs(self.model))
@@ -194,6 +243,12 @@ class GroqClient:
                     except (TypeError, json.JSONDecodeError): args = {"_parse_error": "arguments JSON invalide"}
                     result = call_tool_fn(name, args if isinstance(args, dict) else {})
                 except Exception as exc: result = {"error": f"{type(exc).__name__}: {exc}"}
+                if name == "create_request_draft" and isinstance(result, dict) and result.get("token") and not result.get("error") and result.get("valid", True) is not False:
+                    pending_draft = dict(result)
+                    draft_resolved = False
+                elif name == "resolve_request_draft" and isinstance(result, dict) and not result.get("error") and result.get("confirmed") in {True, False}:
+                    pending_draft = None
+                    draft_resolved = True
                 if isinstance(result, dict):
                     section = result.get("section_num", result.get("section_citee"))
                     if isinstance(section, int) and 0 <= section <= 4: tool_sections.append(section)

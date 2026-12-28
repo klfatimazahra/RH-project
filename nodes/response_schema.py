@@ -49,14 +49,15 @@ def normalize_response(value: dict[str, Any] | None, *, fallback_intention: str 
     value = value if isinstance(value, dict) else {}
     intention = value.get("intention")
     if intention not in {"question", "action", "hors"}: intention = fallback_intention if fallback_intention in {"question", "action", "hors"} else "question"
-    text = value.get("reponse", value.get("answer", value.get("response", value.get("message", ""))))
-    text = str(text or "").strip()
+    text = value.get("reponse", value.get("response", value.get("answer", value.get("message", value.get("text", value.get("reply", ""))))))
+    text = str(text or "").replace("**", "").replace("`", "").strip()
     if not text: raise ValueError("LLM response is missing a non-empty reponse field.")
     section = value.get("section_citee", fallback_section)
     if isinstance(section, bool): section = fallback_section
     try: section = int(section)
     except (TypeError, ValueError): section = fallback_section
     if not 0 <= section <= 4: section = fallback_section if 0 <= fallback_section <= 4 else 0
-    try: confidence = float(value.get("confiance", 0.0))
+    if intention == "hors": section = 0
+    try: confidence = float(str(value.get("confiance", 0.8)).replace(",", "."))
     except (TypeError, ValueError): confidence = 0.0
     return {"intention": intention, "reponse": text, "section_citee": section, "confiance": max(0.0, min(1.0, confidence)), "mode": str(value.get("mode", "Groq"))}

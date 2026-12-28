@@ -47,6 +47,7 @@ def get_current_date():
 
 @safe_tool
 def get_leave_balance(emp_id: str):
+    emp_id = str(emp_id or "").strip()
     with connect_db(DB) as c:
         e = c.execute("SELECT id,name,balance,active FROM employees WHERE id=?", (emp_id,)).fetchone()
         if not e: return {"error": "Employé introuvable"}
@@ -55,6 +56,7 @@ def get_leave_balance(emp_id: str):
 
 @safe_tool
 def list_employee_requests(emp_id: str):
+    emp_id = str(emp_id or "").strip()
     with connect_db(DB) as c:
         return [{**dict(r), "reference": f"RH-{int(r['id']):03d}"} for r in c.execute("SELECT id,kind,start,end,status,days FROM req WHERE emp=? ORDER BY id ASC", (emp_id,))]
 
@@ -67,6 +69,7 @@ def count_working_days(start_date: str, end_date: str): return {"working_days": 
 
 @safe_tool
 def validate_request_rules(emp_id: str, kind: int, start_date: str, end_date: str):
+    emp_id = str(emp_id or "").strip()
     kind = int(kind)
     if kind not in (1, 2): return {"valid": False, "error": "Le type doit être 1 ou 2.", "working_days": 0}
     try:
@@ -78,17 +81,19 @@ def validate_request_rules(emp_id: str, kind: int, start_date: str, end_date: st
 
 @safe_tool
 def create_request_draft(emp_id: str, kind: int, start_date: str, end_date: str):
+    emp_id = str(emp_id or "").strip()
     kind = int(kind)
     result = validate_request_rules(emp_id, kind, start_date, end_date)
     if not result["valid"]: return result
-    token = secrets.token_urlsafe(18); expires = datetime.now().timestamp() + 900
+    token = secrets.token_urlsafe(18); expires_in_minutes = 10; expires = datetime.now().timestamp() + expires_in_minutes * 60
     with connect_db(DB) as c:
         c.execute("INSERT INTO drafts VALUES(?,?,?,?,?,?)", (token, emp_id, expires, kind, start_date, end_date)); export_db_snapshot(c, DB_EXPORT_DIR)
-    return {"token": token, "kind": kind, "label": "Congés payés" if kind == 1 else "Télétravail", "start_date": start_date, "end_date": end_date, "working_days": result["working_days"], "expires_at": datetime.fromtimestamp(expires).isoformat()}
+    return {"token": token, "kind": kind, "label": "Congés payés" if kind == 1 else "Télétravail", "start_date": start_date, "end_date": end_date, "working_days": result["working_days"], "expires_in_minutes": expires_in_minutes, "expires_at": datetime.fromtimestamp(expires).strftime("%d/%m/%Y à %H:%M")}
 
 @safe_tool
 def resolve_request_draft(emp_id: str, token: str, confirmed: bool):
-    confirmed = bool(confirmed)
+    emp_id = str(emp_id or "").strip(); token = str(token or "").strip()
+    confirmed = confirmed is True or str(confirmed).lower() in {"true", "1", "yes", "oui"}
     with connect_db(DB) as c:
         d = c.execute("SELECT * FROM drafts WHERE token=? AND emp=?", (token, emp_id)).fetchone()
         if not d or float(d[2]) < datetime.now().timestamp(): return {"confirmed": False, "error": "Brouillon expiré ou introuvable."}
@@ -100,6 +105,7 @@ def resolve_request_draft(emp_id: str, token: str, confirmed: bool):
 
 @safe_tool
 def cancel_request(emp_id: str, request_id: int):
+    emp_id = str(emp_id or "").strip()
     request_id = int(request_id)
     with connect_db(DB) as c:
         cur = c.execute("UPDATE req SET status='Annulée' WHERE id=? AND emp=? AND status='En attente'", (request_id, emp_id)); export_db_snapshot(c, DB_EXPORT_DIR)
