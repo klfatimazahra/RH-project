@@ -24,10 +24,7 @@ __pycache__/
 *.sqlite3
 *.log
 
-# Generated evaluation snapshots and run history (keep the folder itself).
-evaluation/results/*.json
-evaluation/results/history/*.json
-!evaluation/results/.gitkeep
+
 
 # Archives & OS clutter
 *.zip

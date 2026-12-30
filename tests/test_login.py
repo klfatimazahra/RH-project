@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import unittest
 from http.server import ThreadingHTTPServer
+from unittest.mock import patch
 
 import requests
 
@@ -34,6 +36,14 @@ class PortalAuthTests(unittest.TestCase):
     def test_anonymous_rejected(self) -> None:
         self.assertEqual(self.post("state").status_code, 401)
         self.assertEqual(self.post("login", login="admin", password="").status_code, 401)
+
+    def test_login_on_railway_public_domain(self) -> None:
+        self.session.headers.update({"Host": "lumen.example", "Origin": "https://lumen.example"})
+        credentials = {"login": "admin", "password": portal.admin_password}
+        with patch.dict(os.environ, {"RAILWAY_PUBLIC_DOMAIN": "lumen.example"}):
+            self.assertEqual(self.post("login", **credentials).status_code, 200)
+            self.session.headers["Origin"] = "https://evil.example"
+            self.assertEqual(self.post("login", **credentials).status_code, 403)
 
     def test_employee_access_control(self) -> None:
         self.assertEqual(self.post("login", login="E01", password=portal.employee_password).status_code, 200)
