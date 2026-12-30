@@ -1,4 +1,4 @@
-name: lumen_projet_RH
+name: lumen_projet_RH_v2
 
 services:
   portail:
@@ -17,7 +17,7 @@ services:
       GROQ_API_KEY: ${GROQ_API_KEY:-}
       GROQ_MODEL: ${GROQ_MODEL:-openai/gpt-oss-20b}
       GROQ_TEMPERATURE: ${GROQ_TEMPERATURE:-0}
-      GROQ_MAX_TOKENS: ${GROQ_MAX_TOKENS:-512}
+      GROQ_MAX_TOKENS: ${GROQ_MAX_TOKENS:-1024}
       GROQ_TIMEOUT: ${GROQ_TIMEOUT:-45}
       PROMPT_VERSION: ${PROMPT_VERSION:-2}
       LANGSMITH_API_KEY: ${LANGSMITH_API_KEY:-}
@@ -34,3 +34,4 @@ services:
 
 volumes:
   rhdata: {}
+

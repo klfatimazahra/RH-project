@@ -21,7 +21,7 @@ from evaluation.judge import build_context_for_case, evaluate_faithfulness, run_
 from evaluation.store import get_results_dir, load_experiments, save_experiments
 from graph.hr_workflow import build_hr_workflow
 from llm.llm_provider import create_groq_client
-from tools.tool_registry import create_all_tools
+from tools.tool_registry import evaluation_tools
 
 EXPERIMENT_CONFIGS: list[tuple[int, str]] = [
     (version, model)
@@ -54,8 +54,6 @@ def run_single_experiment(
 ) -> dict[str, Any]:
     """Run one (prompt_version, model) experiment with dry-run actions and 429 safety."""
     settings = load_settings()
-    tools = create_all_tools()
-    workflow = build_hr_workflow(tools=tools, settings=settings)
     judge_client = create_groq_client(settings=settings, model_override=settings.judge_model)
 
     cases = load_eval_cases()
@@ -78,70 +76,65 @@ def run_single_experiment(
     per_question: list[dict[str, Any]] = []
     latencies: list[float] = []
 
-    for q_idx, case in enumerate(cases, 1):
-        started = time.perf_counter()
-        output = workflow.invoke(
-            {
-                "q": case["question"],
-                "use_llm": True,
-                "model": model,
-                "version": version,
-                "rag": False,
-            }
-        )
-        elapsed_ms = round(1000 * (time.perf_counter() - started), 1)
-        latencies.append(elapsed_ms)
+    with evaluation_tools() as tools:
+        workflow = build_hr_workflow(tools=tools, settings=settings)
+        for q_idx, case in enumerate(cases, 1):
+            started = time.perf_counter()
+            output = workflow.invoke(
+                {
+                    "q": case["question"],
+                    "model": model,
+                    "version": version,
+                }
+            )
+            elapsed_ms = round(1000 * (time.perf_counter() - started), 1)
+            latencies.append(elapsed_ms)
 
-        # Dry-run safety: discard any confirmation draft token so no real ticket is persisted.
-        token = output.pop("token", None)
-        if token:
-            tools.request_store.pop_draft(token)
+            ev_intent = intent_accuracy(output, case)["score"]
+            ev_section = section_citation_accuracy(output, case)["score"]
+            ev_refusal = refusal_accuracy(output, case)["score"]
+            if case["intention"] == "action":
+                # An action is judged by its operational response from cas.csv, not by
+                # policy citation: a confirmation is not a policy excerpt.
+                expected = case["attendu"].casefold()
+                actual = str(output.get("reponse", "")).casefold()
+                ev_faith = {
+                    "score": int(expected in actual),
+                    "comment": f"Réponse action conforme à l'attendu CSV : {case['attendu']}",
+                }
+            else:
+                ctx = build_context_for_case(case["question"], case["section"], tools.policy_sections)
+                ev_faith = evaluate_faithfulness(judge_client, case["question"], ctx, output.get("reponse", ""))
 
-        ev_intent = intent_accuracy(output, case)["score"]
-        ev_section = section_citation_accuracy(output, case)["score"]
-        ev_refusal = refusal_accuracy(output, case)["score"]
-        if case["intention"] == "action":
-            # An action is judged by its operational response from cas.csv, not by
-            # policy citation: a confirmation is not a policy excerpt.
-            expected = case["attendu"].casefold()
-            actual = str(output.get("reponse", "")).casefold()
-            ev_faith = {
-                "score": int(expected in actual),
-                "comment": f"Réponse action conforme à l'attendu CSV : {case['attendu']}",
-            }
-        else:
-            ctx = build_context_for_case(case["question"], case["section"], tools.policy_sections)
-            ev_faith = evaluate_faithfulness(judge_client, case["question"], ctx, output.get("reponse", ""))
+            i_ok = "✅" if ev_intent else "❌"
+            s_ok = "–" if ev_section is None else ("✅" if ev_section else "❌")
+            r_ok = "✅" if ev_refusal else "❌"
+            f_ok = "✅" if ev_faith["score"] else "❌"
+            log_event(
+                "EVAL",
+                f"v{version}·{model} | Q[{q_idx}/{len(cases)}] "
+                f"(intent: attendu={case['intention']}, prédit={output.get('intention')} {i_ok} | "
+                f"section: {s_ok} | refus: {r_ok} | fidélité: {ev_faith['score']}/1 {f_ok} | {round(elapsed_ms/1000, 2)}s)",
+            )
 
-        i_ok = "✅" if ev_intent else "❌"
-        s_ok = "–" if ev_section is None else ("✅" if ev_section else "❌")
-        r_ok = "✅" if ev_refusal else "❌"
-        f_ok = "✅" if ev_faith["score"] else "❌"
-        log_event(
-            "EVAL",
-            f"v{version}·{model} | Q[{q_idx}/{len(cases)}] "
-            f"(intent: attendu={case['intention']}, prédit={output.get('intention')} {i_ok} | "
-            f"section: {s_ok} | refus: {r_ok} | fidélité: {ev_faith['score']}/1 {f_ok} | {round(elapsed_ms/1000, 2)}s)",
-        )
-
-        per_question.append(
-            {
-                "question": case["question"],
-                "expected_intent": case["intention"],
-                "predicted_intent": output.get("intention"),
-                "expected_section": case["section"] or None,
-                "predicted_section": output.get("section_citee"),
-                "answer": output.get("reponse", ""),
-                "ms": elapsed_ms,
-                "intent_ok": ev_intent,
-                "section_ok": ev_section,
-                "refusal_ok": ev_refusal,
-                "faithfulness_ok": ev_faith["score"],
-                "judge_reason": ev_faith["comment"],
-            }
-        )
-        if delay_seconds > 0:
-            time.sleep(delay_seconds)
+            per_question.append(
+                {
+                    "question": case["question"],
+                    "expected_intent": case["intention"],
+                    "predicted_intent": output.get("intention"),
+                    "expected_section": case["section"] or None,
+                    "predicted_section": output.get("section_citee"),
+                    "answer": output.get("reponse", ""),
+                    "ms": elapsed_ms,
+                    "intent_ok": ev_intent,
+                    "section_ok": ev_section,
+                    "refusal_ok": ev_refusal,
+                    "faithfulness_ok": ev_faith["score"],
+                    "judge_reason": ev_faith["comment"],
+                }
+            )
+            if delay_seconds > 0:
+                time.sleep(delay_seconds)
 
     if ls_client is not None:
         try:
@@ -204,7 +197,8 @@ def run_matrix(
         result = run_single_experiment(version, model, limit=limit)
         runs[result["config_id"]] = result
         current = {"runs": runs, "updated_at": datetime.now(timezone.utc).isoformat()}
-        save_experiments(current)
+        if not save_experiments(current):
+            raise RuntimeError("Impossible de sauvegarder le résultat de l’expérience.")
         if progress_callback is not None:
             progress_callback(current)
         log_event(

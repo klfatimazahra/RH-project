@@ -18,27 +18,21 @@ DOCS_DIR: Path = BASE_DIR / "docs"
 MESURES_DIR: Path = BASE_DIR / "mesures"
 RESULTATS_DIR: Path = BASE_DIR / "resultats"
 
-DATABASE: Path = Path(os.getenv("DATABASE", str(BASE_DIR / "lumen.db")))
-POLICY_PATH: Path = Path(os.getenv("POLICY_PATH", str(DATA_DIR / "politique.txt")))
-BALANCES_PATH: Path = Path(os.getenv("BALANCES_PATH", str(DATA_DIR / "soldes.csv")))
-HOLIDAYS_PATH: Path = Path(os.getenv("HOLIDAYS_PATH", str(DATA_DIR / "jours_feries.csv")))
-CASES_PATH: Path = DATA_DIR / "cas.csv"
+load_dotenv(dotenv_path=BASE_DIR / ".env", override=False)
 
-_DEFAULT_DATABASE_PATH = Path(os.getenv("DATABASE", "").strip() or (BASE_DIR / "lumen.db"))
-RAG_INDEX_PATH: Path = Path(
-    os.getenv("RAG_INDEX_PATH", str(_DEFAULT_DATABASE_PATH.parent / "rag_index.json"))
-)
-DB_EXPORT_DIR: Path = Path(
-    os.getenv("DB_EXPORT_DIR", str(_DEFAULT_DATABASE_PATH.parent / "exports"))
-)
+POLICY_PATH: Path = Path(os.getenv("POLICY_PATH") or (DATA_DIR / "politique.txt"))
+BALANCES_PATH: Path = Path(os.getenv("BALANCES_PATH") or (DATA_DIR / "soldes.csv"))
+HOLIDAYS_PATH: Path = Path(os.getenv("HOLIDAYS_PATH") or (DATA_DIR / "jours_feries.csv"))
+CASES_PATH: Path = DATA_DIR / "cas.csv"
 
 DEFAULT_GROQ_MODEL: str = "openai/gpt-oss-20b"
 DEFAULT_JUDGE_MODEL: str = "openai/gpt-oss-120b"
 EVAL_MODELS: tuple[str, ...] = ("openai/gpt-oss-20b", "qwen/qwen3.8-27b")
 _PLACEHOLDER_PREFIXES: tuple[str, ...] = ("your_", "replace_", "changeme")
 
-# Load Lumen/.env without overriding variables already set by Docker/OS.
-load_dotenv(dotenv_path=BASE_DIR / ".env", override=False)
+DATABASE = os.getenv('DATABASE') or str(BASE_DIR / 'lumen.db')
+RAG_INDEX_PATH = Path(os.getenv('RAG_INDEX_PATH') or (Path(DATABASE).parent / 'rag_index.json'))
+DB_EXPORT_DIR = Path(os.getenv('DB_EXPORT_DIR') or (Path(DATABASE).parent / 'exports'))
 
 
 def _is_real_key(value: str | None) -> bool:
@@ -108,7 +102,6 @@ class Settings:
 
 def load_settings() -> Settings:
     """Load and validate configuration from environment variables."""
-    db_env = os.getenv("DATABASE", "").strip()
     return Settings(
         groq_api_key=os.getenv("GROQ_API_KEY") or None,
         groq_model=os.getenv("GROQ_MODEL", DEFAULT_GROQ_MODEL).strip() or DEFAULT_GROQ_MODEL,
@@ -120,7 +113,7 @@ def load_settings() -> Settings:
         langsmith_api_key=os.getenv("LANGSMITH_API_KEY") or None,
         langsmith_project=os.getenv("LANGSMITH_PROJECT", "assistant-rh-sujet9").strip()
         or "assistant-rh-sujet9",
-        database_path=db_env if db_env else str(BASE_DIR / "lumen.db"),
+        database_path=DATABASE,
         bind_host=os.getenv("BIND", "127.0.0.1").strip() or "127.0.0.1",
         port=_parse_int("PORT", 8080, minimum=1, maximum=65535),
         rh_employee_password=os.getenv("RH_EMPLOYEE") or secrets.token_urlsafe(12),

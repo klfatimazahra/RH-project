@@ -110,7 +110,8 @@ def run_calibration(judge_model: str | None = None) -> dict[str, Any]:
         "agreement_pct": round(100 * matches / max(1, len(examples)), 1),
         "examples": results,
     }
-    save_calibration(payload)
+    if not save_calibration(payload):
+        raise RuntimeError("Impossible de sauvegarder la calibration.")
     log_event(
         "CALIBRATION",
         f"Terminée : score={matches}/{len(examples)} ({payload['agreement_pct']}%) | "

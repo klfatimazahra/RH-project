@@ -1,5 +1,6 @@
-"""HR tools package exposing the ToolBundle registry factory."""
+"""Atelier Lumen MCP tools and policy retrieval."""
 
-from tools.tool_registry import ToolBundle, create_all_tools, create_tool
+from tools.tool_registry import ToolBundle, create_all_tools
 
-__all__ = ["ToolBundle", "create_all_tools", "create_tool"]
+__all__ = ["ToolBundle", "create_all_tools"]
+

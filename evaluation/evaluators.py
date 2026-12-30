@@ -5,7 +5,6 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from nodes.response_schema import REFUSAL_MESSAGE
 
 
 def _normalize_intent(value: str | None) -> str:
@@ -45,5 +44,5 @@ def section_citation_accuracy(
 def refusal_accuracy(outputs: dict[str, Any], reference_outputs: dict[str, Any]) -> dict[str, Any]:
     """Check both sides: hors-sujet must be refused; valid RH items must not be refused."""
     expected_refusal = _normalize_intent(reference_outputs.get("intention")) == "hors"
-    is_refusal = outputs.get("reponse") == REFUSAL_MESSAGE or _normalize_intent(outputs.get("intention")) == "hors"
+    is_refusal = _normalize_intent(outputs.get("intention")) == "hors"
     return {"key": "refusal_accuracy", "score": int(is_refusal == expected_refusal)}

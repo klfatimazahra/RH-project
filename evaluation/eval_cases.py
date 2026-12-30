@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Any
 
 from config import CASES_PATH
-from nodes.response_schema import REFUSAL_MESSAGE
 
 
 def load_eval_cases(path: Path = CASES_PATH) -> list[dict[str, str]]:
@@ -23,6 +22,6 @@ def score_output(output: dict[str, Any], case: dict[str, str]) -> list[bool]:
     return [
         output.get("intention") == case["intention"],
         str(output.get("section_citee") or "") == case["section"],
-        (output.get("reponse") == REFUSAL_MESSAGE) == (case["intention"] == "hors"),
+        (output.get("intention") == "hors") == (case["intention"] == "hors"),
         case["attendu"] in str(output.get("reponse", "")),
     ]

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -37,14 +38,29 @@ def check_results_writable() -> tuple[bool, str]:
         return False, f"{target} ({exc})"
 
 
-def _write_atomic(path: Path, data: Any) -> None:
+def _write_atomic(path: Path, data: Any, *, append: bool = False) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = json.dumps(data, ensure_ascii=False, indent=2)
+        if append:
+            with path.open("x", encoding="utf-8") as handle:
+                try:
+                    handle.write(payload)
+                    handle.flush()
+                except OSError:
+                    handle.close()
+                    path.unlink(missing_ok=True)
+                    raise
+            return
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False) as handle:
             handle.write(payload)
             temp_path = Path(handle.name)
-        temp_path.replace(path)
+        try:
+            temp_path.replace(path)
+        finally:
+            temp_path.unlink(missing_ok=True)
+    except FileExistsError:
+        raise
     except OSError as exc:
         raise RuntimeError(f"Impossible d'écrire dans {path.parent} : {exc}") from exc
 
@@ -62,10 +78,17 @@ def _read_json(path: Path) -> dict[str, Any] | None:
 def _save_latest(kind: str, data: dict[str, Any]) -> bool:
     results_dir = get_results_dir()
     latest = results_dir / f"latest_{kind}.json"
+    now = datetime.now(timezone.utc)
+    data = {**data, "timestamp": now.isoformat()}
+    stamp = now.strftime("%Y%m%dT%H%M%S.%fZ")
     try:
+        history = results_dir / "history"
+        path = history / f"{kind}_{stamp}.json"
+        try:
+            _write_atomic(path, data, append=True)
+        except FileExistsError:
+            _write_atomic(history / f"{kind}_{stamp}_{uuid.uuid4().hex}.json", data, append=True)
         _write_atomic(latest, data)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        _write_atomic(results_dir / "history" / f"{kind}_{stamp}.json", data)
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         print(f"[ERREUR] Impossible de sauvegarder les résultats {kind} dans {results_dir} : {exc}", flush=True)
         return False
@@ -99,3 +122,20 @@ def save_experiments(data: dict[str, Any]) -> bool:
 def load_experiments() -> dict[str, Any] | None:
     """Load the latest experiment matrix results, or None if not run yet."""
     return _read_json(get_results_dir() / "latest_experiments.json")
+
+
+def list_history() -> list[dict[str, Any]]:
+    """List recorded runs, including older snapshots without a top-level timestamp."""
+    entries = []
+    for path in (get_results_dir() / "history").glob("*.json"):
+        kind, _, stamp = path.stem.partition("_")
+        if kind not in {"calibration", "experiments"}:
+            continue
+        item = _read_json(path)
+        if not isinstance(item, dict):
+            continue
+        timestamp = item.get("timestamp") or item.get("updated_at")
+        if not timestamp:
+            timestamp = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
+        entries.append({"kind": kind, "timestamp": timestamp})
+    return sorted(entries, key=lambda entry: entry["timestamp"], reverse=True)

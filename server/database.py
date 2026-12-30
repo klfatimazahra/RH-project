@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-import sqlite3
 import csv
 import json
-import os
+import sqlite3
+import tempfile
 from contextlib import closing
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-from config import DB_EXPORT_DIR
+from config import BALANCES_PATH, DB_EXPORT_DIR
 
 
 def connect_db(db_path: str) -> sqlite3.Connection:
@@ -24,29 +24,7 @@ def connect_db(db_path: str) -> sqlite3.Connection:
     return conn
 
 
-def export_db_snapshot(conn: sqlite3.Connection, export_dir: str | Path = DB_EXPORT_DIR) -> None:
-    """Atomically export the runtime tables for volume-level inspection."""
-    target = Path(export_dir); target.mkdir(parents=True, exist_ok=True)
-    for table in ("employees", "req", "drafts", "chat"):
-        rows = conn.execute(f"SELECT * FROM {table}").fetchall()
-        columns = [d[0] for d in conn.execute(f"SELECT * FROM {table} LIMIT 0").description or []]
-        tmp = target / f"{table}.csv.tmp"
-        with tmp.open("w", encoding="utf-8", newline="") as fh:
-            writer = csv.writer(fh); writer.writerow(columns); writer.writerows([tuple(row) for row in rows])
-        tmp.replace(target / f"{table}.csv")
-
-
-def fetch_chat_history(conn: sqlite3.Connection, emp: str, thread: str) -> list[dict[str, str]]:
-    history = []
-    for row in conn.execute("SELECT question,reply FROM chat WHERE emp=? AND thread=? ORDER BY id ASC", (emp, thread)):
-        history.append({"role": "user", "content": row[0]})
-        try: reply = json.loads(row[1]); text = reply.get("reponse", row[1]) if isinstance(reply, dict) else row[1]
-        except (TypeError, json.JSONDecodeError): text = row[1]
-        history.append({"role": "assistant", "content": str(text)})
-    return history
-
-
-def init_db(db_path: str, get_balance: Callable[[str], int]) -> None:
+def init_db(db_path: str, *, export_dir: Path = DB_EXPORT_DIR) -> None:
     """Create tables if missing and seed initial employees and demo requests once."""
     with closing(connect_db(db_path)) as conn, conn:
         conn.executescript(
@@ -84,7 +62,14 @@ def init_db(db_path: str, get_balance: Callable[[str], int]) -> None:
             );
             """
         )
+        conn.execute("BEGIN IMMEDIATE")
+        draft_columns = {row["name"] for row in conn.execute("PRAGMA table_info(drafts)")}
+        if "thread" not in draft_columns:
+            conn.execute("ALTER TABLE drafts ADD COLUMN thread TEXT")
+        conn.execute("CREATE INDEX IF NOT EXISTS chat_emp_thread ON chat(emp, thread, id)")
         if not conn.execute("SELECT 1 FROM employees").fetchone():
+            with BALANCES_PATH.open(encoding="utf-8-sig") as handle:
+                balances = {row["id"].strip(): int(row["jours"]) for row in csv.DictReader(handle)}
             seed_employees = [
                 ("E01", "Lina Amrani", "Designer produit"),
                 ("E02", "Yanis Idrissi", "Développeur"),
@@ -93,7 +78,7 @@ def init_db(db_path: str, get_balance: Callable[[str], int]) -> None:
             for emp_id, name, role in seed_employees:
                 conn.execute(
                     "INSERT INTO employees VALUES(?,?,?,?,1)",
-                    (emp_id, name, role, get_balance(emp_id)),
+                    (emp_id, name, role, balances[emp_id]),
                 )
 
             monday = date.today() - timedelta(days=date.today().weekday())
@@ -111,7 +96,48 @@ def init_db(db_path: str, get_balance: Callable[[str], int]) -> None:
                     "INSERT INTO req VALUES(NULL,?,?,?,?,?,?)",
                     (emp_id, kind, str(start), str(end), status, length),
                 )
-        export_db_snapshot(conn, DB_EXPORT_DIR)
+
+        conn.commit()
+        export_db_snapshot(conn, export_dir)
+
+
+def export_db_snapshot(conn: sqlite3.Connection, export_dir: Path = DB_EXPORT_DIR) -> None:
+    """Export one committed view of SQLite, serializing concurrent publishers."""
+    export_dir = Path(export_dir)
+    export_dir.mkdir(parents=True, exist_ok=True)
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        for table in ("employees", "req", "drafts", "chat"):
+            rows = conn.execute(f"SELECT * FROM {table} ORDER BY rowid")
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="",
+                                             dir=export_dir, delete=False) as handle:
+                temp = Path(handle.name)
+                try:
+                    writer = csv.writer(handle)
+                    writer.writerow(column[0] for column in rows.description)
+                    writer.writerows(rows)
+                except BaseException:
+                    handle.close()
+                    temp.unlink(missing_ok=True)
+                    raise
+            try:
+                temp.replace(export_dir / f"{table}.csv")
+            finally:
+                temp.unlink(missing_ok=True)
+
+
+def fetch_conversation_history(conn, emp, thread):
+    messages = []
+    for row in conn.execute("SELECT question, reply FROM chat WHERE emp=? AND thread=? ORDER BY id ASC",
+                            (emp, thread)):
+        messages.append({"role": "user", "content": row["question"]})
+        try:
+            text = json.loads(row["reply"])["reponse"]
+        except (ValueError, TypeError, KeyError):
+            text = None
+        if isinstance(text, str):
+            messages.append({"role": "assistant", "content": text})
+    return messages
 
 
 def fetch_rows(conn: sqlite3.Connection, sql: str, args: tuple[Any, ...] = ()) -> list[dict[str, Any]]:

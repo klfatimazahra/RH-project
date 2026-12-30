@@ -30,5 +30,9 @@ def build_hr_workflow(
         graph.add_node(node_name, nodes[node_name])
         graph.add_edge(node_name, END)
 
-    graph.add_conditional_edges("classer", lambda state: state["route"])
+    graph.add_conditional_edges(
+        "classer",
+        lambda state: state["route"],
+        {"question": "question", "action": "action", "hors": "hors"},
+    )
     return graph.compile()

@@ -1,24 +1,15 @@
-"""Employee leave balance lookup tool backed by data/soldes.csv."""
-
-from __future__ import annotations
-
-import csv
-from pathlib import Path
-
-from config import BALANCES_PATH
+"""Read live leave balances and pending reservations from SQLite."""
 
 
-def get_leave_balance(employee_id: str, balances_path: Path = BALANCES_PATH) -> int:
-    """Return the remaining leave days for `employee_id` from soldes.csv.
+def get_leave_balance(conn, emp_id: str):
+    employee = conn.execute("SELECT * FROM employees WHERE id=?", (emp_id,)).fetchone()
+    if employee is None:
+        raise ValueError("Employé introuvable.")
+    pending = conn.execute(
+        "SELECT count(*), coalesce(sum(days),0) FROM req WHERE emp=? AND kind=1 AND status='En attente'",
+        (emp_id,),
+    ).fetchone()
+    return {**dict(employee), "active": bool(employee["active"]),
+            "pending_count": pending[0], "pending_days": pending[1],
+            "available_days": employee["balance"] - pending[1]}
 
-    Raises:
-        FileNotFoundError: If soldes.csv is missing.
-        KeyError: If `employee_id` is not found in the CSV.
-    """
-    if not balances_path.exists():
-        raise FileNotFoundError(f"Leave balances file not found: {balances_path}")
-    with balances_path.open(encoding="utf-8-sig") as handle:
-        for row in csv.DictReader(handle):
-            if row["id"].strip() == employee_id:
-                return int(row["jours"])
-    raise KeyError(f"Employee ID {employee_id!r} not found in {balances_path.name}.")

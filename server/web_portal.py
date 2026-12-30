@@ -9,30 +9,29 @@ import re
 import secrets
 import time
 from contextlib import closing
-from datetime import date
+from datetime import datetime, timezone
+from urllib.parse import urlsplit
 from http.cookies import SimpleCookie
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock
 from typing import Any
-from urllib.parse import urlsplit
 
 from config import EVAL_MODELS, MESURES_DIR, RESULTATS_DIR, STATIC_DIR, Settings, load_settings
-from console_logger import log_event, unwrap_exception_group
+from console_logger import log_event
 from evaluation.judge import CALIBRATION_FILE, run_calibration
 from evaluation.langsmith_sync import get_configured_project_url, get_langsmith_status, sync_datasets, sync_results
 from evaluation.runner import run_matrix
-from evaluation.store import check_results_writable, get_results_dir, load_calibration, load_experiments
-from graph.hr_workflow import build_hr_workflow
-from llm.llm_provider import GroqAPIError, MissingAPIKeyError, create_groq_client
-from nodes.response_schema import format_answer, normalize_response
-from server.api_server import APIHandler
-from server.database import connect_db, fetch_rows, init_db, fetch_chat_history, export_db_snapshot
+from evaluation.store import check_results_writable, get_results_dir, list_history, load_calibration, load_experiments
+from llm.llm_provider import GroqAPIError, GroqQuotaError, MissingAPIKeyError
+from server.api_server import APIHandler, handle_api_payload
+from server.database import connect_db, export_db_snapshot, fetch_rows, init_db
+from tools.hr_requests import LABELS
+from tools.leave_balance import get_leave_balance
 from tools.tool_registry import ToolBundle, create_all_tools
 
 settings: Settings = load_settings()
 tools: ToolBundle = create_all_tools()
-workflow = build_hr_workflow(tools=tools, settings=settings)
 
 db_path: str = settings.database_path
 employee_password: str = settings.rh_employee_password
@@ -62,20 +61,12 @@ class AuthForbiddenError(Exception):
 
 def init_portal_db() -> None:
     """Initialize SQLite schema and demo seed rows."""
-    init_db(db_path, tools.get_leave_balance)
+    init_db(db_path)
 
 
 def _require(condition: Any, message: str) -> None:
     if not condition:
         raise ValueError(message)
-
-
-def _count_working_days(start_str: str, end_str: str) -> int:
-    start_date, end_date = date.fromisoformat(start_str), date.fromisoformat(end_str)
-    _require(0 <= (end_date - start_date).days < 366, "Vérifiez les dates et la durée de la demande.")
-    count = len(tools.working_days(start_date, end_date))
-    _require(count > 0, "Choisissez au moins un jour ouvré.")
-    return count
 
 
 def _read_csv_safe(path: Path) -> list[dict[str, str]]:
@@ -89,9 +80,11 @@ def _read_csv_safe(path: Path) -> list[dict[str, str]]:
         return []
 
 
-def dispatch(route: str, payload: dict[str, Any], is_admin: bool = False) -> dict[str, Any]:
+def dispatch(route: str, payload: dict[str, Any], is_admin: bool = False, *, is_api: bool = False) -> dict[str, Any]:
     """Handle authenticated portal actions against SQLite and the HR workflow."""
-    employee_id = "E01"
+    employee_id = payload.get("emp", "E01") if is_api else "E01"
+    if route in ("/question", "/cancel"):
+        return handle_api_payload(payload, database=db_path, emp=employee_id, cancel=route == "/cancel")
     with closing(connect_db(db_path)) as conn, conn:
         def current_employee():
             return conn.execute("SELECT * FROM employees WHERE id=?", (employee_id,)).fetchone()
@@ -104,12 +97,24 @@ def dispatch(route: str, payload: dict[str, Any], is_admin: bool = False) -> dic
                     "bench": _read_csv_safe(MESURES_DIR / "comparatif.csv"),
                     "scores": _read_csv_safe(RESULTATS_DIR / "comparatif.csv"),
                 }
+            drafts = [
+                {"thread": row["thread"], "token": row["token"], "label": LABELS.get(row["kind"]),
+                 "start_date": row["start"], "end_date": row["end"],
+                 "expires_at": datetime.fromtimestamp(row["expires"], timezone.utc).isoformat()}
+                for row in conn.execute(
+                    "SELECT * FROM drafts WHERE emp=? AND thread IS NOT NULL AND expires>? ORDER BY rowid",
+                    (employee_id, time.time()),
+                )
+            ]
+            balance = get_leave_balance(conn, employee_id)
             return {
+                "drafts": drafts,
+                "leave": {key: balance[key] for key in ("balance", "pending_days", "available_days")},
                 "feries": {str(day): name for day, name in tools.holidays.items()},
                 "role": "employee",
                 "user": dict(current_employee()),
                 "requests": fetch_rows(conn, "SELECT * FROM req WHERE emp=? ORDER BY id DESC", (employee_id,)),
-                "history": fetch_rows(conn, "SELECT * FROM chat WHERE emp=? ORDER BY id", (employee_id,)),
+                "history": fetch_rows(conn, "SELECT * FROM chat WHERE emp=? AND thread<>'' ORDER BY id", (employee_id,)),
                 "policy": tools.policy_sections[1:],
                 "groq_configured": settings.groq_configured,
                 "groq_model": settings.groq_model,
@@ -119,11 +124,14 @@ def dispatch(route: str, payload: dict[str, Any], is_admin: bool = False) -> dic
             if not is_admin:
                 raise AuthForbiddenError()
             conn.execute("BEGIN IMMEDIATE")
+            before = conn.total_changes
             if "employee" in payload:
                 emp = payload["employee"]
-                ident = emp.get("id") or "E%02d" % (
-                    1 + conn.execute("SELECT count(*) FROM employees").fetchone()[0]
-                )
+                ident = emp.get("id")
+                if not ident:
+                    existing = [int(row["id"][1:]) for row in conn.execute("SELECT id FROM employees")
+                                if re.fullmatch(r"E[0-9]{2,5}", row["id"])]
+                    ident = f"E{max(existing, default=0) + 1:02d}"
                 _require(
                     re.fullmatch(r"E[0-9]{2,5}", ident)
                     and 0 <= int(emp["balance"]) <= 365
@@ -157,6 +165,9 @@ def dispatch(route: str, payload: dict[str, Any], is_admin: bool = False) -> dic
                     ).rowcount
                     _require(updated, "Solde insuffisant.")
                 conn.execute("UPDATE req SET status=? WHERE id=?", (payload["decision"], req["id"]))
+            conn.commit()
+            if conn.total_changes != before:
+                export_db_snapshot(conn)
             return {
                 "employees": fetch_rows(conn, "SELECT * FROM employees ORDER BY id"),
                 "requests": fetch_rows(
@@ -165,70 +176,7 @@ def dispatch(route: str, payload: dict[str, Any], is_admin: bool = False) -> dic
                 ),
             }
 
-        if route == "/cancel":
-            updated = conn.execute(
-                "UPDATE req SET status='Annulée' WHERE id=? AND emp=? AND status='En attente'",
-                (payload["id"], employee_id),
-            ).rowcount
-            _require(updated, "Annulation impossible.")
-            return {"ok": True}
-
-        _require(route == "/question", "Route inconnue.")
-        thread = str(payload.get("thread", ""))[:60]
-
-        if "token" in payload:
-            logged_question = "Confirmer" if payload.get("confirmer") is True else "Annuler"
-            outcome = tools.mcp_client.call_tool(
-                "resolve_request_draft",
-                {"emp_id": employee_id, "token": str(payload["token"]), "confirmed": payload.get("confirmer") is True},
-            )
-            client = create_groq_client(settings=settings)
-            raw = client.generate_json(
-                "Réponds en français à partir du résultat d'une opération RH. Ne mentionne jamais le token interne et n'utilise pas de Markdown. Retourne reponse, section_citee et confiance.",
-                json.dumps(outcome, ensure_ascii=False),
-            )
-            result = normalize_response({**raw, "intention": "action", "section_citee": 4}, fallback_intention="action", fallback_section=4)
-            result["draft"] = None
-            result["resolved"] = outcome
-        else:
-            logged_question = str(payload.get("question", "")).strip()
-            _require(0 < len(logged_question) <= 600, "Saisissez une question courte.")
-
-            started = time.perf_counter()
-            history = fetch_chat_history(conn, employee_id, thread)
-            result = workflow.invoke(
-                {
-                    "q": logged_question,
-                    "emp": employee_id,
-                    "thread": thread,
-                    "history": history,
-                    "balance": current_employee()["balance"],
-                }
-            )
-            result = {**result, **normalize_response(
-                result,
-                fallback_intention=result.get("route", "question"),
-                fallback_section=result.get("n", 0),
-            )}
-            elapsed_ms = round(1000 * (time.perf_counter() - started), 1)
-            log_event(
-                "CHAT",
-                f"user={employee_id} | q={logged_question[:60]!r} | intent={result.get('intention')} | "
-                f"section={result.get('section_citee')} | {elapsed_ms}ms",
-            )
-            result["mode"] = f"Groq + MCP · {settings.groq_model}"
-
-        result["thread"] = thread
-        result.setdefault("draft", result.get("pending_draft"))
-
-        if thread:
-            safe_reply = {k: v for k, v in result.items() if k not in {"token", "history"}}
-            conn.execute(
-                "INSERT INTO chat VALUES(NULL,?,?,?,?)",
-                (employee_id, thread, logged_question, json.dumps(safe_reply, ensure_ascii=False)),
-            )
-        export_db_snapshot(conn)
-        return result
+        raise ValueError("Route inconnue.")
 
 
 class PortalHandler(APIHandler):
@@ -376,6 +324,7 @@ class PortalHandler(APIHandler):
                         "eval_running": eval_running,
                         "eval_kind": eval_kind,
                         "eval_error": eval_error,
+                        "history": list_history(),
                     },
                 )
                 return
@@ -467,25 +416,25 @@ class PortalHandler(APIHandler):
                     self.send_json(503, {"error": str(exc)})
                 return
 
-            self.send_json(200, dispatch(self.path, payload, role == "admin"))
+            self.send_json(200, dispatch(self.path, payload, role == "admin", is_api=is_api_call))
         except AuthForbiddenError:
             self.send_json(403, {"error": "Accès interdit."})
-        except (OSError, RuntimeError) as exc:
-            log_event("ERREUR", f"POST {self.path} | {exc}")
-            self.send_json(500, {"error": str(exc)[:200]})
         except MissingAPIKeyError as exc:
             log_event("ERREUR", f"POST {self.path} | {exc}")
             self.send_json(503, {"error": str(exc)})
+        except GroqQuotaError as exc:
+            self.send_json(429, {"error": str(exc)})
         except GroqAPIError as exc:
             log_event("ERREUR", f"POST {self.path} | Groq: {exc}")
             self.send_json(503, {"error": f"Groq indisponible : {exc}"})
+        except (OSError, RuntimeError) as exc:
+            log_event("ERREUR", f"POST {self.path} | {exc}")
+            self.send_json(500, {"error": str(exc)[:200]})
         except ValueError as exc:
             self.send_json(400, {"error": str(exc)[:180]})
         except Exception as exc:
-            leaves = unwrap_exception_group(exc)
-            detail = "; ".join(f"{item['type']}: {item['message']}" for item in leaves)
-            log_event("ERREUR", f"POST {self.path} | {detail}\n{leaves[0]['traceback'] if leaves else ''}")
-            self.send_json(500, {"error": detail or "Impossible de traiter la demande."})
+            log_event("ERREUR", f"POST {self.path} | {type(exc).__name__}: {exc}")
+            self.send_json(400, {"error": "Impossible de traiter la demande."})
 
 
 def run_portal() -> None:

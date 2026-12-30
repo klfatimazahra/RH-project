@@ -39,9 +39,9 @@ Pour suivre les logs ou arrêter le projet :
 docker compose logs -f portail
 docker compose down
 ```
-## login with the default password 
-- Pour un Employee : `E01` , `RH_EMPLOYEE`(password)
-- Pour un ADMIN : `admin` , `RH_ADMIN`(adminpassword)
+## Connexion 
+- Espace salarié : `E01` , `RH_EMPLOYEE`(password)
+- Espace administration : `admin` , `RH_ADMIN`(adminpassword)
 ## Fonctionnement général
 
 - `data/` contient la politique RH, les soldes, les jours fériés et les cas de test.
@@ -97,7 +97,7 @@ Lumen/
 │   └── prompt_templates.py      # Centralized V1 (zero-shot) and V2 (few-shot) prompts
 ├── tools/
 │   ├── tool_registry.py         # Tool factory registering and bundling all HR tools
-│   ├── policy_retriever.py      # Loads data/politique.txt and runs BM25 passage retrieval
+│   ├── policy_retriever.py      # Loads data/politique.txt and runs section retrieval with TF-IDF
 │   ├── leave_balance.py         # Reads employee balances from data/soldes.csv
 │   ├── hr_requests.py           # In-memory confirmation drafts and ticket store (API mode)
 │   └── work_calendar.py         # Working days, public holidays, notice and weekly quota rules

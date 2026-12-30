@@ -39,15 +39,28 @@ def validate_request_rules(
     end_str: str,
     holidays: dict[date, str],
     now: datetime | None = None,
-) -> None:
+) -> int:
     """Validate HR policy rules for leave (kind=1) or remote work (kind=2).
 
     Raises:
         ValueError: With a French user-facing explanation when any rule is violated.
     """
+    if type(kind) is not int or kind not in (1, 2):
+        raise ValueError("Type de demande invalide.")
+    employee = conn.execute("SELECT balance, active FROM employees WHERE id=?", (employee_id,)).fetchone()
+    if employee is None or not employee["active"]:
+        raise ValueError("Employé inconnu ou inactif.")
     current_time = now or datetime.now()
     first_date = date.fromisoformat(start_str)
     last_date = date.fromisoformat(end_str)
+    if not 0 <= (last_date - first_date).days < 366 or first_date < current_time.date():
+        raise ValueError("Choisissez une période à venir de moins d’un an.")
+    overlap = conn.execute(
+        "SELECT 1 FROM req WHERE emp=? AND status IN ('Acceptée','En attente') AND start<=? AND end>=?",
+        (employee_id, last_date.isoformat(), first_date.isoformat()),
+    ).fetchone()
+    if overlap:
+        raise ValueError("Cette période chevauche une demande existante.")
     days = working_days(first_date, last_date, holidays)
     if not days:
         raise ValueError("Aucun jour ouvré sur cette période.")
@@ -61,12 +74,7 @@ def validate_request_rules(
             "SELECT coalesce(sum(days), 0) FROM req WHERE emp=? AND kind=1 AND status='En attente'",
             (employee_id,),
         ).fetchone()[0]
-        row = conn.execute(
-            "SELECT balance FROM employees WHERE id=?",
-            (employee_id,),
-        ).fetchone()
-        balance = row[0] if row else 0
-        if reserved + len(days) > balance:
+        if reserved + len(days) > employee["balance"]:
             raise ValueError("Solde insuffisant après prise en compte des congés en attente.")
     else:
         # Policy §2: 48-hour notice and max 2 remote-work days per ISO week.
@@ -90,3 +98,4 @@ def validate_request_rules(
             raise ValueError(
                 "Deux jours de télétravail maximum par semaine (§ 2), demandes en attente incluses."
             )
+    return len(days)

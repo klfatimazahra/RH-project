@@ -7,8 +7,7 @@ requests>=2.32,<3
 # Groq API SDK
 groq>=0.13,<1
 
-# Local MCP tool server/client
-mcp>=1.9,<2
-
 # Environment variable loading (.env)
 python-dotenv>=1.0,<2
+
+mcp>=1.12,<2
