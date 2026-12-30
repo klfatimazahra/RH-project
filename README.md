@@ -1,130 +1,154 @@
 # Lumen RH
 
-Lumen RH est un assistant conversationnel pour les demandes de ressources humaines.
-Il répond aux questions sur la politique RH, consulte les soldes de congés, prépare
-des demandes de congé ou de télétravail et refuse les questions hors sujet.
+**Assistant conversationnel et portail de gestion des demandes RH deploye sur [lumen-rh.up.railway.app](https://lumen-rh.up.railway.app/).**
 
-Le projet utilise Python, LangGraph, Pydantic, SQLite et l’API Groq. Il fournit une
-interface employé, un espace administrateur et un module d’évaluation des modèles.
+## 1. Objectif
 
-## Démarrage rapide — Docker recommandé
+Lumen RH centralise la consultation de la politique interne, le suivi du solde de congés et la gestion des demandes de congés ou de télétravail. Le salarié dispose d’un tableau de bord, d’un assistant et d’un historique. Le responsable RH suit les demandes à traiter, prend une décision et accède à l’évaluation des réponses de l’assistant.
 
-Depuis le dossier `Lumen` :
+## 2. Architecture
 
-```powershell
-Copy-Item .env.example .env
+```text
+Navigateur (HTML, CSS et JavaScript)
+        │ Requêtes JSON et cookie de session
+        ▼
+Portail HTTP Python (server/web_portal.py)
+        ├── Comptes, rôles, demandes et administration ──► SQLite
+        ├── Assistant ──► LangGraph ──► Nœuds conversationnels
+        │                       ├── Outils RH MCP (transport stdio)
+        │                       │   ├── Politique RH et recherche TF-IDF
+        │                       │   └── Calendrier, soldes et demandes
+        │                       └── API Groq pour la génération
+        └── Évaluation ──► Cas de test et résultats locaux
+                            └── Publication LangSmith facultative
 ```
 
-Renseignez `GROQ_API_KEY` dans `.env`. Pour activer le lien et la synchronisation
-LangSmith, renseignez également `LANGSMITH_API_KEY` et l’URL exacte de votre projet :
+| Couche                  | Modules                                                    | Responsabilité                                                                                     |
+| ----------------------- | ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| Présentation           | `static/index.html`, `ui.js`, `admin.js`, `ui.css` | Connexion, tableau de bord, assistant, demandes, administration et évaluation                      |
+| Portail                 | `server/web_portal.py`, `server/database.py`           | Service HTTP, contrôle des rôles, initialisation et accès à SQLite                              |
+| Orchestration           | `graph/hr_workflow.py`, `nodes/`                       | Classification, routage, validation et construction de la réponse                                  |
+| Outils RH               | `tools/mcp_client.py`, `tools/mcp_server.py`           | Recherche, calcul des jours ouvrés, vérification des règles et gestion des demandes              |
+| Données                | `data/`, base SQLite                                     | Politique de référence, soldes de départ, jours fériés, cas d’évaluation et état du portail |
+| Modèles et évaluation | `llm/`, `prompts/`, `evaluation/`                    | Requêtes Groq, comparaison des réponses, jugement et suivi des résultats                         |
 
-```env
-LANGSMITH_PROJECT=assistant-rh-sujet9
-LANGSMITH_ENDPOINT=https://aws.api.smith.langchain.com
-LANGSMITH_WORKSPACE_ID=<workspace-id>
-LANGSMITH_PROJECT_URL=https://aws.smith.langchain.com/o/<workspace-id>/projects/p/<project-id>
+## 3. Diagramme UML des cas d’utilisation
+
+```mermaid
+flowchart LR
+    E["Salarié / Client E01"]
+    A["Administrateur / Service RH"]
+
+    subgraph L["Portail Lumen RH"]
+        U0(["Se connecter"])
+        U1(["Consulter le tableau de bord et la politique RH"])
+        U2(["Interroger l’assistant"])
+        U3(["Préparer et confirmer une demande"])
+        U4(["Suivre ou annuler une demande"])
+        U5(["Accepter ou refuser une demande"])
+        U6(["Gérer les profils salariés"])
+        U7(["Évaluer les réponses de l’assistant"])
+    end
+
+    E --- U0
+    E --- U1
+    E --- U2
+    E --- U3
+    E --- U4
+    A --- U0
+    A --- U5
+    A --- U6
+    A --- U7
 ```
 
-Puis lancez :
+La référence de demande relie les deux espaces. Le salarié retrouve RH-004 dans son historique et le service RH utilise cette même référence pour traiter le dossier.
+
+## 4. Traitement d’une interaction
+
+1. **Connexion.** Le portail identifie le rôle et ouvre une session. Les opérations d’administration et d’évaluation sont réservées au rôle RH.
+2. **Classification.** LangGraph dirige le message vers une réponse RH, une action ou un refus hors périmètre.
+3. **Question documentaire.** La recherche TF-IDF classe les sections de la politique. En mode RAG, les passages retenus sont fournis à Groq avec la question. Le mode direct sert de comparaison. La consultation du solde s’appuie sur les données métier.
+4. **Demande.** Les outils vérifient les dates et les règles applicables avant de préparer le brouillon. La confirmation enregistre la demande et permet son suivi dans le portail.
+5. **Décision RH.** Le responsable traite la demande. Le salarié consulte ensuite le statut dans son espace.
+6. **Évaluation.** Les cas de `data/cas.csv` servent à comparer des configurations. La calibration concerne le juge automatique. Les résultats enregistrés peuvent être consultés localement et synchronisés vers LangSmith si ce service est configuré.
+
+## 5. Reproduire la démonstration
+
+Depuis la racine des sources, créez votre propre configuration à partir de `.env.example` si nécessaire. Renseignez `RH_EMPLOYEE` et `RH_ADMIN` pour définir les mots de passe des deux comptes. La clé `GROQ_API_KEY` active les appels au modèle. Les paramètres LangSmith sont facultatifs.
 
 ```powershell
 docker compose up --build -d
-```
-
-Ouvrez <http://127.0.0.1:8082/>.
-
-Pour suivre les logs ou arrêter le projet :
-
-```powershell
 docker compose logs -f portail
-docker compose down
-```
-## Connexion 
-- Espace salarié : `E01` , `RH_EMPLOYEE`(password)
-- Espace administration : `admin` , `RH_ADMIN`(adminpassword)
-## Fonctionnement général
-
-- `data/` contient la politique RH, les soldes, les jours fériés et les cas de test.
-- `nodes/`, `graph/` et `tools/` contiennent la logique de l’assistant.
-- `server/` fournit le portail web et l’API.
-- `static/` contient l’interface utilisateur.
-- `evaluation/` contient la calibration, l’évaluation et le stockage des résultats.
-- `tests/` contient les tests automatisés.
-
-## LangSmith dans l’espace Admin
-
-La page Admin **Évaluation** contient une carte LangSmith avec le bouton
-**Ouvrir LangSmith**. Pour utiliser le lien exact de votre workspace, ajoutez dans
-`.env` :
-
-```env
-LANGSMITH_PROJECT=assistant-rh-sujet9
-LANGSMITH_PROJECT_URL=https://smith.langchain.com/o/<workspace>/projects/p/<project>
 ```
 
-La carte est visible uniquement par `RH_ADMIN`. Elle permet aussi de synchroniser
-les datasets et les résultats déjà enregistrés, sans relancer Groq.
+Ouvrez [le portail Docker](http://127.0.0.1:8082/). Connectez-vous avec `E01` côté salarié et `admin` côté RH. Si les mots de passe n’ont pas été configurés, le portail les génère au démarrage et les affiche dans ses journaux locaux.
 
-Commandes Docker disponibles :
+Pour un lancement Python, avec Python 3.13 ou une version compatible :
 
 ```powershell
-# Statut et URL directe du projet LangSmith
-docker compose exec -T portail python -m evaluation.langsmith_sync status
-
-# Synchroniser les datasets locaux
-docker compose exec -T portail python -m evaluation.langsmith_sync datasets
-
-# Synchroniser les résultats existants sans nouvel appel Groq
-docker compose exec -T portail python -m evaluation.langsmith_sync results
-
-# Tout synchroniser
-docker compose exec -T portail python -m evaluation.langsmith_sync all
+python -m pip install -r requirements.txt
+$env:PORT = "8082"
+python -m server.web_portal
 ```
 
-## 1. Architecture Overview
+Terminez la session Docker avec `docker compose down`, ou le lancement Python avec **Ctrl+C**.
 
-```text
-Lumen/
-├── .env.example                 # Template for GROQ_API_KEY, GROQ_MODEL, and portal settings
-├── .gitignore                   # Excludes .env, .venv/, __pycache__/, databases, logs, caches
-├── requirements.txt             # Python dependencies (pip)
-├── Dockerfile                   # Container image running the web portal (Python 3.13)
-├── compose.yaml                 # Docker Compose setup exposing http://127.0.0.1:8082
-├── config.py                    # Centralized .env loader, pathlib paths, and Groq validation
-├── llm/
-│   └── llm_provider.py          # Simple GroqClient wrapper + factory with 429 retry logic
-├── prompts/
-│   └── prompt_templates.py      # Centralized V1 (zero-shot) and V2 (few-shot) prompts
-├── tools/
-│   ├── tool_registry.py         # Tool factory registering and bundling all HR tools
-│   ├── policy_retriever.py      # Loads data/politique.txt and runs section retrieval with TF-IDF
-│   ├── leave_balance.py         # Reads employee balances from data/soldes.csv
-│   ├── hr_requests.py           # In-memory confirmation drafts and ticket store (API mode)
-│   └── work_calendar.py         # Working days, public holidays, notice and weekly quota rules
-├── nodes/
-│   ├── node_builder.py          # Node factory wiring LangGraph nodes via dependency injection
-│   ├── response_schema.py       # Shared Pydantic response model and standard messages
-│   ├── intent_classifier.py     # Classifies route (question/action/hors) and policy section
-│   ├── question_responder.py    # Balance shortcut, Groq (RAG / Direct), and rule fallback
-│   ├── action_handler.py        # Date validation and draft token creation
-│   └── scope_refusal.py         # Polite refusal for out-of-scope queries
-├── graph/
-│   └── hr_workflow.py           # Compiles the LangGraph StateGraph workflow
-├── server/
-│   ├── database.py              # SQLite connection, schema init, and demo seed data
-│   ├── api_server.py            # Standalone HTTP API (POST /question)
-│   └── web_portal.py            # Full web portal (sessions, auth, static UI, API routes)
-├── evaluation/
-│   ├── eval_cases.py            # Loads data/cas.csv and computes deterministic scores
-│   ├── store.py                 # Atomic latest snapshots + timestamped history
-│   ├── benchmark_runner.py      # Runs direct/RAG benchmarks with Groq
-│   ├── answer_judge.py          # Groq LLM-as-a-judge evaluator + factual guardrails
-│   ├── results_checker.py       # Integrity checker for comparatif.csv and essai*.json
-│   └── langsmith_publisher.py   # Optional LangSmith dataset/experiment publisher
-├── data/                        # politique.txt, soldes.csv, jours_feries.csv, cas.csv
-├── static/                      # index.html, ui.js, ui.css, admin.js, lina.png
-├── tests/                       # unittest suite (workflow, portal, auth, calendar, Groq client)
-├── docs/                        # Project HTML guides, Demo-12-etapes.html, PPTX slides
-├── mesures/                     # Empty folder reserved for evaluation outputs
-└── resultats/                   # Empty folder reserved for archived evaluation outputs
-```
+## 6. Captures d’écran commentées
+
+Les sept captures suivent le parcours du salarié, puis celui du responsable RH. Elles proviennent de la version documentée et utilisent les données de démonstration.
+
+### Écran 1 — Connexion au portail
+
+![Formulaire de connexion](docs/captures/01-connexion.jpg)
+
+- **Qui l’utilise** — Le salarié (`E01`) ou le responsable RH (`admin`).
+- **Ce qu’on voit** — Les champs d’identifiant et de mot de passe et le bouton **Se connecter**.
+- **À quoi il sert** — Le serveur identifie le compte, ouvre une session et affiche les fonctions autorisées pour son rôle.
+
+### Écran 2 — Tableau de bord salarié
+
+![Tableau de bord du salarié E01](docs/captures/02-tableau-salarie.jpg)
+
+- **Qui l’utilise** — Lina, la salariée de démonstration.
+- **Ce qu’on voit** — Un solde de 12 jours ouvrés, dont 2 réservés par une demande en attente. Il reste 10 jours disponibles. Les compteurs résument les demandes par statut.
+- **À quoi il sert** — Vérifier ses jours disponibles avant de poser des congés. Le salarié peut consulter ses dernières demandes et son calendrier, ouvrir l’assistant ou commencer une nouvelle demande.
+
+### Écran 3 — Assistant RH
+
+![Interface de l’assistant RH](docs/captures/03-assistant.jpg)
+
+- **Qui l’utilise** — Le salarié qui cherche une information RH.
+- **Ce qu’on voit** — La zone de conversation contient une question saisie sur le plafond de remboursement des repas professionnels.
+- **À quoi il sert** — Poser une question en langage naturel. Selon la demande, le serveur consulte la politique interne ou mobilise un outil RH. La capture illustre la saisie. Le parcours de réponse testé exige une clé Groq.
+
+### Écran 4 — Mes demandes
+
+![Historique et calendrier des demandes](docs/captures/04-demandes.jpg)
+
+- **Qui l’utilise** — Le salarié qui suit ses propres demandes.
+- **Ce qu’on voit** — Deux demandes de congés visibles sur quatre demandes au total, avec le filtre Congés payés. La demande de congé `RH-004` est en attente. Le calendrier indique les périodes et la liste propose des filtres.
+- **À quoi il sert** — Retrouver une demande, vérifier la décision du service RH ou retirer une demande encore en attente avec **Annuler**.
+
+### Écran 5 — Administration RH
+
+![Administration des demandes et des profils](docs/captures/05-administration.jpg)
+
+- **Qui l’utilise** — Le responsable RH.
+- **Ce qu’on voit** — Trois salariés actifs, cinq demandes au total et le dossier RH-004 retrouvé avec la recherche. La section **Collaborateurs** donne accès aux profils.
+- **À quoi il sert** — Examiner les demandes de plusieurs salariés et les traiter avec **Accepter** ou **Refuser**. La référence `RH-004` relie le dossier affiché ici à la demande que Lina voit sur l’écran précédent.
+
+### Écran 6 — Évaluation de l’assistant
+
+![Calibration et matrice d’évaluation](docs/captures/06-evaluation.jpg)
+
+- **Qui l’utilise** — L’administrateur qui évalue les réponses de l’assistant.
+- **Ce qu’on voit** — Le statut de LangSmith, cinq exemples fixes pour la calibration du juge et une matrice de 25 questions. Le menu permet de sélectionner une version de prompt et un modèle.
+- **À quoi il sert** — Comparer les configurations sur les mêmes questions et inspecter les réponses et leurs scores après une exécution. La capture montre la page avant le lancement des mesures.
+
+### Écran 7 — Politique RH
+
+![Consultation de la politique RH](docs/captures/07-politique.jpg)
+
+- **Qui l’utilise** — Le salarié qui consulte les règles internes.
+- **Ce qu’on voit** — Le champ de recherche et la section **Congés payés**, avec le droit annuel, le délai de dépôt et les conditions de report. Les rubriques télétravail, frais et suivi sont accessibles sur le même écran.
+- **À quoi il sert** — Vérifier une règle avant de poser une question ou de préparer une demande.
