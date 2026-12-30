@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 import mimetypes
 import re
 import secrets
@@ -245,11 +246,17 @@ class PortalHandler(APIHandler):
                 api_key.encode(),
             )
             host_header = self.headers.get("Host", "")
-            is_local_ui = (
-                self.headers.get("Origin") == f"http://{host_header}"
+            origin = self.headers.get("Origin")
+            public_domain = os.getenv("RAILWAY_PUBLIC_DOMAIN", "")
+            same_origin = (
+                origin == f"http://{host_header}"
                 and host_header.split(":")[0] in ("127.0.0.1", "localhost")
-                and self.headers.get("X-Lumen") == "demo"
+            ) or (
+                bool(public_domain)
+                and host_header == public_domain
+                and origin == f"https://{public_domain}"
             )
+            is_local_ui = same_origin and self.headers.get("X-Lumen") == "demo"
             if not is_api_call and not is_local_ui:
                 raise AuthForbiddenError()
 
